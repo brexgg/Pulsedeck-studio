@@ -577,7 +577,8 @@ async fn run_download_task(app: AppHandle, task: DownloadTask) {
 pub async fn cancel_task(app: &AppHandle, task_id: &str) -> Result<(), String> {
     let pid_opt = {
         let state = app.state::<AppState>();
-        state.downloads.active_pids.lock().await.remove(task_id)
+        let pid = state.downloads.active_pids.lock().await.remove(task_id);
+        pid
     };
 
     if let Some(pid) = pid_opt {
