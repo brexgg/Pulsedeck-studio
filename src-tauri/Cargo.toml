@@ -1,0 +1,27 @@
+[package]
+name = "pulsedeck-studio"
+version = "1.0.0"
+description = "PulseDeck Studio — Central Multimídia Profissional com yt-dlp e FFmpeg"
+authors = ["PulseDeck"]
+edition = "2021"
+
+[lib]
+name = "pulsedeck_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-shell = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+regex = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5"
