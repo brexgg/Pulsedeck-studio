@@ -1,191 +1,186 @@
-import React, { useState } from "react";
+import React from "react";
+import { motion } from "framer-motion";
 import {
-  Home,
-  Library,
+  Sparkles,
   Search,
+  Library,
   Download,
-  Film,
   Settings,
-  Plus,
-  ListMusic,
-  Trash2,
-  FolderOpen,
   CheckCircle2,
   AlertTriangle,
+  ListMusic,
 } from "lucide-react";
-import { ActiveTab, EnvStatus, Playlist } from "../types/media";
+import { APPLE_SPRING } from "../lib/motion";
+import type { EngineStatus, NavTab, Playlist } from "../types/media";
 
 interface SidebarProps {
-  activeTab: ActiveTab;
-  onSelectTab: (tab: ActiveTab) => void;
+  activeTab: NavTab;
+  onSelectTab: (tab: NavTab) => void;
+  activeDownloadsCount: number;
+  libraryCount: number;
   playlists: Playlist[];
-  selectedPlaylistId: string;
-  onSelectPlaylist: (id: string) => void;
-  onCreatePlaylist: (name: string) => Promise<void>;
-  onDeletePlaylist: (id: string) => Promise<void>;
-  activeDownloadCount: number;
-  envStatus: EnvStatus | null;
-  onOpenDownloadsFolder: () => void;
+  selectedPlaylistId: string | null;
+  onSelectPlaylist: (playlistId: string | null) => void;
+  engineStatus: EngineStatus | null;
 }
+
+const NAV_ITEMS: { id: NavTab; label: string; icon: React.FC<{ className?: string }> }[] = [
+  { id: "home", label: "Início & Baixar", icon: Sparkles },
+  { id: "search", label: "Busca Híbrida", icon: Search },
+  { id: "library", label: "Biblioteca", icon: Library },
+  { id: "downloads", label: "Downloads", icon: Download },
+  { id: "settings", label: "Ajustes", icon: Settings },
+];
 
 export const Sidebar: React.FC<SidebarProps> = ({
   activeTab,
   onSelectTab,
+  activeDownloadsCount,
+  libraryCount,
   playlists,
   selectedPlaylistId,
   onSelectPlaylist,
-  onCreatePlaylist,
-  onDeletePlaylist,
-  activeDownloadCount,
-  envStatus,
-  onOpenDownloadsFolder,
+  engineStatus,
 }) => {
-  const [creating, setCreating] = useState(false);
-  const [newPlName, setNewPlName] = useState("");
-
-  const navItems: { id: ActiveTab; label: string; icon: React.ReactNode; badge?: number }[] = [
-    { id: "home", label: "Início & Baixar", icon: <Home className="w-4 h-4" /> },
-    { id: "search", label: "Busca Híbrida", icon: <Search className="w-4 h-4" /> },
-    { id: "library", label: "Biblioteca", icon: <Library className="w-4 h-4" /> },
-    {
-      id: "downloads",
-      label: "Fila de Downloads",
-      icon: <Download className="w-4 h-4" />,
-      badge: activeDownloadCount > 0 ? activeDownloadCount : undefined,
-    },
-    { id: "video", label: "Modo Teatro", icon: <Film className="w-4 h-4" /> },
-    { id: "settings", label: "Configurações", icon: <Settings className="w-4 h-4" /> },
-  ];
-
-  const handleCreate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const clean = newPlName.trim();
-    if (!clean) return;
-    await onCreatePlaylist(clean);
-    setNewPlName("");
-    setCreating(false);
-  };
+  const ready = Boolean(engineStatus?.yt_dlp_ready);
 
   return (
-    <aside className="w-60 bg-obsidian-900 border-r border-obsidian-700/60 flex flex-col shrink-0">
-      {/* Main Nav */}
-      <nav className="p-3 space-y-1">
-        {navItems.map((item) => {
-          const isActive = activeTab === item.id;
-          return (
-            <button
-              key={item.id}
-              onClick={() => {
-                if (item.id === "library") onSelectPlaylist("ALL");
-                onSelectTab(item.id);
-              }}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-all ${
-                isActive
-                  ? "bg-blue-500/15 text-blue-400 border border-blue-500/20"
-                  : "text-slate-400 hover:text-slate-100 hover:bg-obsidian-800/80 border border-transparent"
-              }`}
-            >
-              <span className="flex items-center gap-3">
-                {item.icon}
-                {item.label}
-              </span>
-              {item.badge !== undefined && (
-                <span className="text-[11px] font-bold bg-blue-500 text-white px-2 py-0.5 rounded-full">
-                  {item.badge}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </nav>
+    <aside className="relative z-20 flex w-[228px] shrink-0 flex-col pb-3 pl-3 pt-1">
+      <div className="liquid-glass flex h-full flex-col justify-between rounded-[26px] p-3">
+        <div className="flex flex-col gap-5 overflow-y-auto pr-0.5">
+          {/* Primary Navigation with Apple Liquid Glass Sliding Lens */}
+          <div>
+            <p className="mb-2 px-3 text-[10.5px] font-semibold uppercase tracking-[0.07em] text-[var(--text-tertiary)]">
+              Estúdio
+            </p>
+            <nav className="flex flex-col gap-1">
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const isActive = activeTab === item.id && !selectedPlaylistId;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      onSelectPlaylist(null);
+                      onSelectTab(item.id);
+                    }}
+                    className={`group relative flex h-[40px] w-full items-center justify-between rounded-[14px] px-3 text-[13px] font-medium transition-colors ${
+                      isActive
+                        ? "text-[var(--text-primary)]"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {isActive && (
+                      <motion.span
+                        layoutId="sidebar-liquid-pill"
+                        transition={APPLE_SPRING}
+                        className="liquid-glass-pill absolute inset-0 rounded-[14px]"
+                      />
+                    )}
+                    <span className="relative z-10 flex items-center gap-2.5">
+                      <Icon
+                        className={`h-[16px] w-[16px] transition-colors ${
+                          isActive
+                            ? "text-[var(--accent)]"
+                            : "text-[var(--text-tertiary)] group-hover:text-[var(--text-primary)]"
+                        }`}
+                      />
+                      <span>{item.label}</span>
+                    </span>
 
-      {/* Playlists Section */}
-      <div className="px-4 pt-3 pb-2 flex items-center justify-between border-t border-obsidian-700/50">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-          Playlists
-        </span>
-        <button
-          onClick={() => setCreating((v) => !v)}
-          title="Nova Playlist"
-          className="p-1 rounded-md text-slate-400 hover:text-white hover:bg-obsidian-800 transition"
-        >
-          <Plus className="w-3.5 h-3.5" />
-        </button>
-      </div>
+                    {item.id === "downloads" && activeDownloadsCount > 0 && (
+                      <motion.span
+                        initial={{ scale: 0.6 }}
+                        animate={{ scale: 1 }}
+                        className="relative z-10 flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[var(--accent)] px-1.5 text-[10.5px] font-semibold text-white tabular-nums shadow-[0_2px_8px_var(--accent-glow)]"
+                      >
+                        {activeDownloadsCount}
+                      </motion.span>
+                    )}
 
-      {creating && (
-        <form onSubmit={handleCreate} className="px-3 pb-2">
-          <input
-            autoFocus
-            value={newPlName}
-            onChange={(e) => setNewPlName(e.target.value)}
-            onKeyDown={(e) => e.key === "Escape" && setCreating(false)}
-            placeholder="Nome da playlist..."
-            className="w-full px-2.5 py-1.5 text-xs bg-obsidian-800 border border-blue-500/50 rounded-md text-white focus:outline-none"
-          />
-        </form>
-      )}
+                    {item.id === "library" && libraryCount > 0 && (
+                      <span className="relative z-10 text-[11px] font-medium text-[var(--text-tertiary)] tabular-nums">
+                        {libraryCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
 
-      <div className="flex-1 overflow-y-auto px-3 space-y-0.5 pb-3">
-        {playlists.map((pl) => {
-          const isSelected = activeTab === "library" && selectedPlaylistId === pl.id;
-          return (
-            <div
-              key={pl.id}
-              className={`group flex items-center justify-between px-2.5 py-2 rounded-lg cursor-pointer transition ${
-                isSelected
-                  ? "bg-obsidian-800 text-blue-400"
-                  : "text-slate-400 hover:text-slate-100 hover:bg-obsidian-800/60"
-              }`}
-              onClick={() => {
-                onSelectPlaylist(pl.id);
-                onSelectTab("library");
-              }}
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <ListMusic className="w-3.5 h-3.5 shrink-0 opacity-75" />
-                <span className="text-xs font-medium truncate">{pl.name}</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <span className="text-[11px] text-slate-500">{pl.itemCount}</span>
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onDeletePlaylist(pl.id);
-                  }}
-                  title="Excluir playlist"
-                  className="opacity-0 group-hover:opacity-100 p-0.5 text-slate-500 hover:text-red-400 transition"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
+          {/* Playlists Section */}
+          {playlists.length > 0 && (
+            <div>
+              <p className="mb-2 px-3 text-[10.5px] font-semibold uppercase tracking-[0.07em] text-[var(--text-tertiary)]">
+                Playlists
+              </p>
+              <div className="flex flex-col gap-1">
+                {playlists.map((pl) => {
+                  const active = activeTab === "library" && selectedPlaylistId === pl.id;
+                  return (
+                    <button
+                      key={pl.id}
+                      type="button"
+                      onClick={() => {
+                        onSelectPlaylist(pl.id);
+                        onSelectTab("library");
+                      }}
+                      className={`relative flex h-9 w-full items-center justify-between rounded-[13px] px-3 text-[12.5px] font-medium transition-colors ${
+                        active
+                          ? "text-[var(--text-primary)]"
+                          : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId="sidebar-liquid-pill"
+                          transition={APPLE_SPRING}
+                          className="liquid-glass-pill absolute inset-0 rounded-[13px]"
+                        />
+                      )}
+                      <span className="relative z-10 flex min-w-0 items-center gap-2.5">
+                        <ListMusic className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                        <span className="truncate">{pl.name}</span>
+                      </span>
+                      <span className="relative z-10 text-[11px] text-[var(--text-tertiary)] tabular-nums">
+                        {pl.item_count}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
-          );
-        })}
-      </div>
-
-      {/* Engine Status Footer */}
-      <div className="p-3 border-t border-obsidian-700/60 bg-obsidian-950/50 space-y-2">
-        <div className="flex items-center justify-between text-[11px]">
-          <span className="flex items-center gap-1.5 text-slate-400">
-            {envStatus?.ytdlpFound && envStatus?.ffmpegFound ? (
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-            ) : (
-              <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
-            )}
-            {envStatus?.ytdlpFound && envStatus?.ffmpegFound ? "Motor Pronto" : "Verificar Binários"}
-          </span>
-          <span className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-obsidian-800 text-slate-400 border border-obsidian-700">
-            {envStatus?.portableMode ? "Portable" : "Desktop"}
-          </span>
+          )}
         </div>
 
+        {/* Engine Status Liquid Capsule */}
         <button
-          onClick={onOpenDownloadsFolder}
-          className="w-full flex items-center justify-center gap-2 py-1.5 px-2.5 rounded-lg bg-obsidian-800 hover:bg-obsidian-700 text-xs text-slate-300 border border-obsidian-700/80 transition"
+          type="button"
+          onClick={() => onSelectTab("settings")}
+          className="liquid-well mt-3 flex items-center justify-between rounded-[16px] px-3 py-2.5 text-left transition-colors hover:bg-[var(--glass-hover-bg)]"
         >
-          <FolderOpen className="w-3.5 h-3.5" />
-          Abrir pasta de mídia
+          <div className="flex items-center gap-2.5 min-w-0">
+            {ready ? (
+              <span className="relative flex h-2.5 w-2.5 shrink-0">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--success)] opacity-45" />
+                <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[var(--success)]" />
+              </span>
+            ) : (
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--warning)]" />
+            )}
+            <div className="min-w-0">
+              <p className="truncate text-[12px] font-semibold text-[var(--text-primary)]">
+                {ready ? "Motor Pronto" : "Verificar Motor"}
+              </p>
+              <p className="truncate text-[10.5px] text-[var(--text-tertiary)]">
+                {engineStatus?.is_portable ? "Portable" : "Desktop"} ·{" "}
+                {engineStatus?.ffmpeg_ready ? "FFmpeg OK" : "Sem FFmpeg"}
+              </p>
+            </div>
+          </div>
+          {ready && <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--success)]/80" />}
         </button>
       </div>
     </aside>

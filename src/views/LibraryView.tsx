@@ -1,272 +1,442 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
 import {
   Play,
-  LayoutGrid,
-  List,
-  RefreshCw,
-  FolderPlus,
+  Heart,
+  FolderOpen,
   Trash2,
   Music,
   Film,
-  ListPlus,
+  LayoutGrid,
+  List,
+  Plus,
+  ListMusic,
+  Search,
   X,
 } from "lucide-react";
-import { MediaItem, Playlist } from "../types/media";
-import { formatBytes, formatDuration, toAssetUrl } from "../lib/format";
+import {
+  LiquidButton,
+  LiquidCard,
+  LiquidSegmentedControl,
+  LiveWaveform,
+} from "../components/LiquidPrimitives";
+import { APPLE_SPRING, APPLE_SPRING_BOUNCY } from "../lib/motion";
+import { formatBytes, formatDuration } from "../lib/format";
+import type { MediaItem, Playlist } from "../types/media";
+
+type FilterType = "all" | "audio" | "video" | "favorites";
+type ViewMode = "grid" | "list";
 
 interface LibraryViewProps {
-  items: MediaItem[];
+  media: MediaItem[];
   playlists: Playlist[];
-  selectedPlaylistId: string;
+  selectedPlaylist: Playlist | null;
   currentTrackId: string | null;
-  mediaFilter: "all" | "audio" | "video";
-  onChangeFilter: (f: "all" | "audio" | "video") => void;
-  onPlayTrack: (track: MediaItem, queue: MediaItem[]) => void;
-  onScanFolder: () => Promise<void>;
-  onImportFiles: () => Promise<void>;
+  isPlaying: boolean;
+  onPlayMedia: (item: MediaItem) => void;
+  onToggleFavorite: (id: string) => void;
+  onDeleteMedia: (id: string, deleteFile: boolean) => void;
+  onRevealFile: (path: string) => void;
+  onCreatePlaylist: (name: string) => Promise<void>;
+  onDeletePlaylist: (id: string) => Promise<void>;
   onAddToPlaylist: (playlistId: string, mediaId: string) => Promise<void>;
-  onRemoveFromPlaylist: (playlistId: string, mediaId: string) => Promise<void>;
-  onDeleteItem: (mediaId: string, deleteFile: boolean) => Promise<void>;
 }
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
-  items,
+  media,
   playlists,
-  selectedPlaylistId,
+  selectedPlaylist,
   currentTrackId,
-  mediaFilter,
-  onChangeFilter,
-  onPlayTrack,
-  onScanFolder,
-  onImportFiles,
+  isPlaying,
+  onPlayMedia,
+  onToggleFavorite,
+  onDeleteMedia,
+  onRevealFile,
+  onCreatePlaylist,
+  onDeletePlaylist,
   onAddToPlaylist,
-  onRemoveFromPlaylist,
-  onDeleteItem,
 }) => {
-  const [viewMode, setViewMode] = useState<"list" | "grid">("list");
-  const [scanning, setScanning] = useState(false);
+  const [filter, setFilter] = useState<FilterType>("all");
+  const [viewMode, setViewMode] = useState<ViewMode>("grid");
+  const [localSearch, setLocalSearch] = useState("");
+  const [creatingPlaylist, setCreatingPlaylist] = useState(false);
+  const [newPlaylistName, setNewPlaylistName] = useState("");
+  const [playlistMenuId, setPlaylistMenuId] = useState<string | null>(null);
 
-  const activePlaylist = playlists.find((p) => p.id === selectedPlaylistId);
+  const filtered = useMemo(() => {
+    const q = localSearch.trim().toLowerCase();
+    return media.filter((m) => {
+      if (filter === "audio" && m.media_type !== "audio") return false;
+      if (filter === "video" && m.media_type !== "video") return false;
+      if (filter === "favorites" && !m.is_favorite) return false;
+      if (
+        q &&
+        !m.title.toLowerCase().includes(q) &&
+        !m.channel.toLowerCase().includes(q) &&
+        !m.format.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [media, filter, localSearch]);
 
-  const handleScan = async () => {
-    setScanning(true);
-    try {
-      await onScanFolder();
-    } finally {
-      setScanning(false);
-    }
+  const handleCreatePlaylistSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newPlaylistName.trim()) return;
+    await onCreatePlaylist(newPlaylistName.trim());
+    setNewPlaylistName("");
+    setCreatingPlaylist(false);
   };
 
   return (
-    <div className="p-6 space-y-5 max-w-6xl mx-auto">
+    <div className="mx-auto flex w-full max-w-[1040px] flex-col gap-5 pb-28">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-wrap items-end justify-between gap-4 pt-1">
         <div>
-          <h1 className="text-2xl font-bold text-white">
-            {activePlaylist ? activePlaylist.name : "Biblioteca Completa"}
+          <p className="text-[12px] font-semibold uppercase tracking-[0.08em] text-[var(--accent)]">
+            {selectedPlaylist ? "Playlist" : "Coleção Local"}
+          </p>
+          <h1 className="mt-0.5 text-[28px] font-semibold tracking-[-0.032em] text-[var(--text-primary)]">
+            {selectedPlaylist ? selectedPlaylist.name : "Biblioteca"}
           </h1>
-          <p className="text-xs text-slate-400 mt-0.5">{items.length} mídias disponíveis</p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex bg-obsidian-900 border border-obsidian-700 rounded-lg p-0.5 text-xs">
-            {(["all", "audio", "video"] as const).map((f) => (
-              <button
-                key={f}
-                onClick={() => onChangeFilter(f)}
-                className={`px-3 py-1 rounded-md font-medium transition ${
-                  mediaFilter === f
-                    ? "bg-blue-600 text-white"
-                    : "text-slate-400 hover:text-white"
-                }`}
-              >
-                {f === "all" ? "Tudo" : f === "audio" ? "Áudio" : "Vídeo"}
-              </button>
-            ))}
-          </div>
-
-          <button
-            onClick={onImportFiles}
-            className="px-3 py-1.5 rounded-lg bg-obsidian-800 hover:bg-obsidian-700 border border-obsidian-700 text-xs text-slate-200 flex items-center gap-1.5 transition"
-          >
-            <FolderPlus className="w-3.5 h-3.5" />
-            Importar
-          </button>
-
-          <button
-            onClick={handleScan}
-            className="px-3 py-1.5 rounded-lg bg-obsidian-800 hover:bg-obsidian-700 border border-obsidian-700 text-xs text-slate-200 flex items-center gap-1.5 transition"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${scanning ? "animate-spin" : ""}`} />
-            Sincronizar
-          </button>
-
-          <div className="flex bg-obsidian-900 border border-obsidian-700 rounded-lg p-0.5">
-            <button
-              onClick={() => setViewMode("list")}
-              className={`p-1.5 rounded-md ${viewMode === "list" ? "bg-obsidian-700 text-white" : "text-slate-400"}`}
+        <div className="flex items-center gap-2">
+          {selectedPlaylist ? (
+            <LiquidButton
+              variant="danger"
+              size="sm"
+              onClick={() => onDeletePlaylist(selectedPlaylist.id)}
             >
-              <List className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={() => setViewMode("grid")}
-              className={`p-1.5 rounded-md ${viewMode === "grid" ? "bg-obsidian-700 text-white" : "text-slate-400"}`}
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Excluir playlist</span>
+            </LiquidButton>
+          ) : (
+            <LiquidButton
+              variant="glass"
+              size="sm"
+              onClick={() => setCreatingPlaylist(!creatingPlaylist)}
             >
-              <LayoutGrid className="w-3.5 h-3.5" />
-            </button>
-          </div>
+              <Plus className="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span>Nova Playlist</span>
+            </LiquidButton>
+          )}
         </div>
       </div>
 
-      {/* Empty state */}
-      {items.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-obsidian-700 bg-obsidian-900/40 p-12 text-center">
-          <Music className="w-9 h-9 text-slate-600 mx-auto mb-2" />
-          <p className="text-sm text-slate-300 font-medium">Nenhuma mídia encontrada aqui</p>
-          <p className="text-xs text-slate-500 mt-1">
-            Baixe novos itens ou importe arquivos MP3/MP4 do seu computador.
-          </p>
-        </div>
-      ) : viewMode === "grid" ? (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
-          {items.map((item) => {
-            const thumb = toAssetUrl(item.thumbnailPath);
-            const active = item.id === currentTrackId;
-            return (
-              <div
-                key={item.id}
-                onClick={() => onPlayTrack(item, items)}
-                className={`group rounded-xl p-3 border cursor-pointer transition ${
-                  active
-                    ? "bg-blue-500/10 border-blue-500/40"
-                    : "bg-obsidian-900/80 border-obsidian-700/60 hover:bg-obsidian-800"
-                }`}
+      {/* Inline Animated Create Playlist Glass Pill */}
+      <AnimatePresence>
+        {creatingPlaylist && (
+          <motion.form
+            onSubmit={handleCreatePlaylistSubmit}
+            initial={{ opacity: 0, y: -10, height: 0 }}
+            animate={{ opacity: 1, y: 0, height: "auto" }}
+            exit={{ opacity: 0, y: -10, height: 0 }}
+            transition={APPLE_SPRING}
+            className="overflow-hidden"
+          >
+            <LiquidCard className="flex items-center gap-2.5 p-3">
+              <ListMusic className="ml-1 h-4 w-4 text-[var(--accent)]" />
+              <input
+                type="text"
+                autoFocus
+                value={newPlaylistName}
+                onChange={(e) => setNewPlaylistName(e.target.value)}
+                placeholder="Nome da nova playlist..."
+                className="flex-1 bg-transparent text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
+              />
+              <LiquidButton type="submit" variant="primary" size="sm">
+                Criar
+              </LiquidButton>
+              <button
+                type="button"
+                onClick={() => setCreatingPlaylist(false)}
+                className="rounded-full p-1 text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
               >
-                <div className="relative aspect-square rounded-lg overflow-hidden bg-obsidian-950 mb-2.5 flex items-center justify-center">
-                  {thumb ? (
-                    <img src={thumb} alt="" className="w-full h-full object-cover" />
-                  ) : item.mediaType === "video" ? (
-                    <Film className="w-9 h-9 text-blue-500/60" />
-                  ) : (
-                    <Music className="w-9 h-9 text-slate-600" />
-                  )}
-                  <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 transition flex items-center justify-center">
-                    <div className="w-10 h-10 rounded-full bg-blue-500 text-white flex items-center justify-center shadow-lg">
-                      <Play className="w-4 h-4 fill-current ml-0.5" />
-                    </div>
-                  </div>
-                </div>
-                <div className="text-sm font-semibold text-white truncate">{item.title}</div>
-                <div className="text-xs text-slate-400 truncate mt-0.5">
-                  {item.artist} · {formatBytes(item.sizeBytes)}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      ) : (
-        <div className="rounded-xl bg-obsidian-900/70 border border-obsidian-700/60 overflow-hidden">
-          <div className="grid grid-cols-12 px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500 border-b border-obsidian-800">
-            <div className="col-span-6">Título</div>
-            <div className="col-span-2">Formato</div>
-            <div className="col-span-2">Tamanho</div>
-            <div className="col-span-2 text-right">Ações</div>
+                <X className="h-4 w-4" />
+              </button>
+            </LiquidCard>
+          </motion.form>
+        )}
+      </AnimatePresence>
+
+      {/* Filter Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <LiquidSegmentedControl
+          layoutId="library-filter-pill"
+          options={[
+            { value: "all", label: "Todos", badge: media.length },
+            { value: "audio", label: "Áudio" },
+            { value: "video", label: "Vídeo" },
+            { value: "favorites", label: "Favoritos" },
+          ]}
+          value={filter}
+          onChange={setFilter}
+        />
+
+        <div className="flex items-center gap-2">
+          <div className="liquid-well flex h-9 items-center gap-2 rounded-[13px] px-3">
+            <Search className="h-3.5 w-3.5 text-[var(--text-tertiary)]" />
+            <input
+              type="text"
+              value={localSearch}
+              onChange={(e) => setLocalSearch(e.target.value)}
+              placeholder="Filtrar biblioteca..."
+              className="w-40 bg-transparent text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
+            />
           </div>
-          <div className="divide-y divide-obsidian-800/70">
-            {items.map((item) => {
-              const thumb = toAssetUrl(item.thumbnailPath);
+
+          <LiquidSegmentedControl
+            layoutId="library-view-mode"
+            options={[
+              { value: "grid", label: "", icon: <LayoutGrid className="h-3.5 w-3.5" /> },
+              { value: "list", label: "", icon: <List className="h-3.5 w-3.5" /> },
+            ]}
+            value={viewMode}
+            onChange={setViewMode}
+          />
+        </div>
+      </div>
+
+      {/* Empty State */}
+      {filtered.length === 0 ? (
+        <LiquidCard className="flex flex-col items-center justify-center p-12 text-center">
+          <div className="liquid-glass-pill flex h-12 w-12 items-center justify-center rounded-[16px] text-[var(--text-tertiary)]">
+            <Music className="h-5 w-5" />
+          </div>
+          <p className="mt-3 text-[14px] font-semibold text-[var(--text-primary)]">
+            Nenhuma mídia encontrada
+          </p>
+          <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">
+            Ajuste o filtro ou baixe novas músicas e vídeos para preencher sua coleção.
+          </p>
+        </LiquidCard>
+      ) : viewMode === "grid" ? (
+        <motion.div
+          layout
+          className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3"
+        >
+          <AnimatePresence>
+            {filtered.map((item) => {
               const active = item.id === currentTrackId;
               return (
-                <div
+                <motion.div
                   key={item.id}
-                  onDoubleClick={() => onPlayTrack(item, items)}
-                  className={`grid grid-cols-12 items-center px-4 py-2.5 text-sm transition ${
-                    active ? "bg-blue-500/10" : "hover:bg-obsidian-800/60"
-                  }`}
+                  layout
+                  initial={{ opacity: 0, scale: 0.96 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.94 }}
+                  transition={APPLE_SPRING}
                 >
-                  <div className="col-span-6 flex items-center gap-3 min-w-0 pr-3">
-                    <button
-                      onClick={() => onPlayTrack(item, items)}
-                      className="relative w-10 h-10 rounded-lg bg-obsidian-950 overflow-hidden flex items-center justify-center shrink-0 group"
+                  <LiquidCard interactive className="group relative flex flex-col p-3">
+                    <div
+                      onClick={() => onPlayMedia(item)}
+                      className="relative aspect-video w-full cursor-pointer overflow-hidden rounded-[15px] bg-[var(--glass-well-bg)]"
                     >
-                      {thumb ? (
-                        <img src={thumb} alt="" className="w-full h-full object-cover" />
-                      ) : item.mediaType === "video" ? (
-                        <Film className="w-4 h-4 text-blue-400" />
+                      {item.thumbnail_url ? (
+                        <img
+                          src={item.thumbnail_url}
+                          alt={item.title}
+                          className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                        />
                       ) : (
-                        <Music className="w-4 h-4 text-slate-500" />
+                        <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#20A4FF]/20 to-[#007AFF]/15 text-[var(--accent)]">
+                          {item.media_type === "video" ? (
+                            <Film className="h-8 w-8" />
+                          ) : (
+                            <Music className="h-8 w-8" />
+                          )}
+                        </div>
                       )}
-                      <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition">
-                        <Play className="w-4 h-4 text-white fill-current" />
+
+                      <div className="absolute inset-0 flex items-center justify-center bg-black/30 opacity-0 backdrop-blur-[2px] transition-opacity group-hover:opacity-100">
+                        <div className="flex h-11 w-11 items-center justify-center rounded-full bg-white/90 text-black shadow-lg">
+                          <Play className="ml-0.5 h-5 w-5 fill-current" />
+                        </div>
                       </div>
-                    </button>
-                    <div className="min-w-0">
-                      <div className={`font-medium truncate ${active ? "text-blue-400" : "text-slate-100"}`}>
-                        {item.title}
-                      </div>
-                      <div className="text-xs text-slate-400 truncate">
-                        {item.artist}
-                        {item.durationSecs > 0 ? ` · ${formatDuration(item.durationSecs)}` : ""}
-                      </div>
+
+                      <span className="absolute left-2 top-2 rounded-full bg-black/55 px-2 py-0.5 text-[10px] font-semibold uppercase text-white backdrop-blur-md">
+                        {item.format}
+                      </span>
+
+                      {item.duration > 0 && (
+                        <span className="absolute bottom-2 right-2 rounded-md bg-black/65 px-1.5 py-0.5 text-[10.5px] font-medium text-white backdrop-blur-md tabular-nums">
+                          {formatDuration(item.duration)}
+                        </span>
+                      )}
                     </div>
-                  </div>
 
-                  <div className="col-span-2">
-                    <span className="text-[11px] font-semibold uppercase px-2 py-0.5 rounded bg-obsidian-800 text-slate-300 border border-obsidian-700">
-                      {item.format}
-                    </span>
-                  </div>
+                    <div className="mt-3 flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          {active && <LiveWaveform playing={isPlaying} />}
+                          <h3 className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+                            {item.title}
+                          </h3>
+                        </div>
+                        <p className="mt-0.5 truncate text-[11.5px] text-[var(--text-secondary)]">
+                          {item.channel} · {formatBytes(item.file_size)}
+                        </p>
+                      </div>
 
-                  <div className="col-span-2 text-xs text-slate-400 font-mono">
-                    {formatBytes(item.sizeBytes)}
-                  </div>
-
-                  <div className="col-span-2 flex items-center justify-end gap-1.5">
-                    <div className="relative flex items-center">
-                      <ListPlus className="w-3.5 h-3.5 text-slate-400 pointer-events-none absolute left-2" />
-                      <select
-                        defaultValue=""
-                        onChange={(e) => {
-                          if (e.target.value) {
-                            onAddToPlaylist(e.target.value, item.id);
-                            e.target.value = "";
-                          }
-                        }}
-                        title="Adicionar à playlist"
-                        className="pl-7 pr-2 py-1 text-[11px] bg-obsidian-800 border border-obsidian-700 rounded-md text-slate-300 focus:outline-none max-w-[96px]"
+                      <motion.button
+                        whileTap={{ scale: 0.78 }}
+                        transition={APPLE_SPRING_BOUNCY}
+                        onClick={() => onToggleFavorite(item.id)}
+                        className="rounded-full p-1.5 text-[var(--text-tertiary)] hover:bg-[var(--glass-well-bg)]"
                       >
-                        <option value="">Playlist</option>
-                        {playlists.map((pl) => (
-                          <option key={pl.id} value={pl.id}>
-                            {pl.name}
-                          </option>
-                        ))}
-                      </select>
+                        <Heart
+                          className={`h-4 w-4 ${
+                            item.is_favorite ? "fill-[#ff375f] text-[#ff375f]" : ""
+                          }`}
+                        />
+                      </motion.button>
                     </div>
 
-                    {selectedPlaylistId !== "ALL" && (
+                    {/* Action Row */}
+                    <div className="mt-3 flex items-center justify-between border-t border-[var(--glass-divider)] pt-2.5">
+                      <div className="relative flex items-center gap-1">
+                        {playlists.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPlaylistMenuId(playlistMenuId === item.id ? null : item.id)
+                            }
+                            className="rounded-[9px] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--glass-well-bg)] hover:text-[var(--text-primary)]"
+                            title="Adicionar à playlist"
+                          >
+                            <ListMusic className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onRevealFile(item.file_path)}
+                          className="rounded-[9px] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--glass-well-bg)] hover:text-[var(--text-primary)]"
+                          title="Mostrar na pasta"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                        </button>
+
+                        {playlistMenuId === item.id && (
+                          <div className="liquid-glass-elevated absolute bottom-9 left-0 z-30 min-w-[165px] rounded-[14px] p-1">
+                            {playlists.map((pl) => (
+                              <button
+                                key={pl.id}
+                                type="button"
+                                onClick={async () => {
+                                  await onAddToPlaylist(pl.id, item.id);
+                                  setPlaylistMenuId(null);
+                                }}
+                                className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--accent-soft)]"
+                              >
+                                <Plus className="h-3 w-3 text-[var(--accent)]" />
+                                <span className="truncate">{pl.name}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
                       <button
-                        onClick={() => onRemoveFromPlaylist(selectedPlaylistId, item.id)}
-                        title="Remover desta playlist"
-                        className="p-1.5 rounded-md text-slate-400 hover:text-amber-400 hover:bg-obsidian-800 transition"
+                        type="button"
+                        onClick={() => onDeleteMedia(item.id, false)}
+                        className="rounded-[9px] p-1.5 text-[var(--text-tertiary)] hover:bg-[var(--danger)]/12 hover:text-[var(--danger)]"
+                        title="Remover da biblioteca"
                       >
-                        <X className="w-3.5 h-3.5" />
+                        <Trash2 className="h-3.5 w-3.5" />
                       </button>
-                    )}
-
-                    <button
-                      onClick={() => onDeleteItem(item.id, false)}
-                      title="Remover da biblioteca"
-                      className="p-1.5 rounded-md text-slate-400 hover:text-red-400 hover:bg-obsidian-800 transition"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
+                    </div>
+                  </LiquidCard>
+                </motion.div>
               );
             })}
-          </div>
-        </div>
+          </AnimatePresence>
+        </motion.div>
+      ) : (
+        <LiquidCard className="divide-y divide-[var(--glass-divider)] overflow-hidden p-1.5">
+          {filtered.map((item) => {
+            const active = item.id === currentTrackId;
+            return (
+              <motion.div
+                key={item.id}
+                layout
+                className="group flex items-center gap-3 rounded-[14px] px-3 py-2.5 transition-colors hover:bg-[var(--glass-well-bg)]"
+              >
+                <button
+                  type="button"
+                  onClick={() => onPlayMedia(item)}
+                  className="relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-[10px] bg-[var(--glass-well-bg)]"
+                >
+                  {item.thumbnail_url ? (
+                    <img
+                      src={item.thumbnail_url}
+                      alt={item.title}
+                      className="h-full w-full object-cover"
+                    />
+                  ) : item.media_type === "video" ? (
+                    <Film className="h-4 w-4 text-[var(--accent)]" />
+                  ) : (
+                    <Music className="h-4 w-4 text-[var(--accent)]" />
+                  )}
+                </button>
+
+                <div
+                  onClick={() => onPlayMedia(item)}
+                  className="min-w-0 flex-1 cursor-pointer"
+                >
+                  <div className="flex items-center gap-2">
+                    {active && <LiveWaveform playing={isPlaying} />}
+                    <p className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                      {item.title}
+                    </p>
+                  </div>
+                  <p className="truncate text-[11.5px] text-[var(--text-secondary)]">
+                    {item.channel}
+                  </p>
+                </div>
+
+                <span className="rounded-md bg-[var(--glass-well-bg)] px-2 py-0.5 text-[10.5px] font-semibold uppercase text-[var(--text-secondary)]">
+                  {item.format}
+                </span>
+                <span className="w-16 text-right text-[11.5px] text-[var(--text-tertiary)] tabular-nums">
+                  {formatBytes(item.file_size)}
+                </span>
+                <span className="w-12 text-right text-[11.5px] text-[var(--text-tertiary)] tabular-nums">
+                  {formatDuration(item.duration)}
+                </span>
+
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => onToggleFavorite(item.id)}
+                    className="rounded-full p-1.5 text-[var(--text-tertiary)] hover:text-[#ff375f]"
+                  >
+                    <Heart
+                      className={`h-3.5 w-3.5 ${
+                        item.is_favorite ? "fill-[#ff375f] text-[#ff375f]" : ""
+                      }`}
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRevealFile(item.file_path)}
+                    className="rounded-full p-1.5 text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteMedia(item.id, false)}
+                    className="rounded-full p-1.5 text-[var(--text-tertiary)] hover:text-[var(--danger)]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </motion.div>
+            );
+          })}
+        </LiquidCard>
       )}
     </div>
   );

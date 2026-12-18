@@ -1,143 +1,197 @@
-use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::process::Stdio;
 use tauri::{AppHandle, Manager};
+use tokio::process::Command;
 
-#[derive(Debug, Clone)]
-pub struct RuntimePaths {
-    pub portable_mode: bool,
-    pub data_dir: PathBuf,
-    pub default_downloads_dir: PathBuf,
-    pub thumbnails_dir: PathBuf,
-    pub db_path: PathBuf,
+use crate::models::EngineStatus;
+
+#[cfg(target_os = "windows")]
+pub fn apply_no_window(cmd: &mut Command) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
-pub fn resolve_runtime_paths(app: &AppHandle) -> RuntimePaths {
-    let exe_dir = env::current_exe()
+#[cfg(not(target_os = "windows"))]
+pub fn apply_no_window(_cmd: &mut Command) {}
+
+#[cfg(target_os = "windows")]
+pub fn apply_no_window_std(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn apply_no_window_std(_cmd: &mut std::process::Command) {}
+
+pub fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
+}
 
-    // Ativa modo portable automaticamente se existir "portable.flag" ou "data/" ao lado do executável
-    let portable_mode = exe_dir.join("portable.flag").exists() || exe_dir.join("data").exists();
+pub fn is_portable_mode() -> bool {
+    exe_dir()
+        .map(|d| d.join("portable.flag").exists())
+        .unwrap_or(false)
+}
 
-    let data_dir = if portable_mode {
-        exe_dir.join("data")
-    } else {
-        app.path()
-            .app_data_dir()
-            .unwrap_or_else(|_| exe_dir.join("data"))
-    };
+pub fn resolve_data_dir(app: &AppHandle) -> PathBuf {
+    if is_portable_mode() {
+        if let Some(dir) = exe_dir() {
+            let p = dir.join("data");
+            let _ = std::fs::create_dir_all(&p);
+            return p;
+        }
+    }
+    let dir = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("PulseDeckStudio"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
 
-    let default_downloads_dir = if portable_mode {
-        data_dir.join("downloads")
-    } else {
-        dirs::audio_dir()
-            .or_else(dirs::download_dir)
-            .map(|d| d.join("PulseDeck Studio"))
-            .unwrap_or_else(|| data_dir.join("downloads"))
-    };
+pub fn default_download_dir(app: &AppHandle) -> PathBuf {
+    if is_portable_mode() {
+        let p = resolve_data_dir(app).join("Downloads");
+        let _ = std::fs::create_dir_all(&p);
+        return p;
+    }
+    let base = dirs::download_dir()
+        .or_else(dirs::audio_dir)
+        .unwrap_or_else(|| resolve_data_dir(app));
+    let p = base.join("PulseDeck");
+    let _ = std::fs::create_dir_all(&p);
+    p
+}
 
-    let thumbnails_dir = data_dir.join("thumbnails");
-    let db_path = data_dir.join("pulsedeck.db");
-
-    let _ = std::fs::create_dir_all(&data_dir);
-    let _ = std::fs::create_dir_all(&default_downloads_dir);
-    let _ = std::fs::create_dir_all(&thumbnails_dir);
-
-    RuntimePaths {
-        portable_mode,
-        data_dir,
-        default_downloads_dir,
-        thumbnails_dir,
-        db_path,
+fn bin_filename(name: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!("{}.exe", name)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        name.to_string()
     }
 }
 
-fn find_in_path(binary_name: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
-        let candidate = dir.join(binary_name);
-        if candidate.is_file() {
-            return Some(candidate);
+pub fn resolve_binary(app: &AppHandle, name: &str) -> Option<PathBuf> {
+    let fname = bin_filename(name);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    // 1. Portable / next-to-exe bin/
+    if let Some(ed) = exe_dir() {
+        candidates.push(ed.join("bin").join(&fname));
+        candidates.push(ed.join(&fname));
+    }
+
+    // 2. Tauri resource dir bin/
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("bin").join(&fname));
+        candidates.push(res_dir.join(&fname));
+    }
+
+    // 3. App data dir bin/
+    let data_dir = resolve_data_dir(app);
+    candidates.push(data_dir.join("bin").join(&fname));
+
+    // 4. Dev fallback: src-tauri/bin/
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("bin").join(&fname));
+        candidates.push(cwd.join("src-tauri").join("bin").join(&fname));
+    }
+
+    for cand in candidates {
+        if cand.is_file() {
+            return Some(cand);
         }
     }
+
+    // 5. Fallback to system PATH
+    let lookup_cmd = if cfg!(target_os = "windows") { "where" } else { "which" };
+    let mut cmd = std::process::Command::new(lookup_cmd);
+    cmd.arg(&fname)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    apply_no_window_std(&mut cmd);
+
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(first_line) = stdout.lines().next() {
+                let p = PathBuf::from(first_line.trim());
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
     None
 }
 
-fn candidate_dirs(app: &AppHandle) -> Vec<PathBuf> {
-    let mut dirs_list = Vec::new();
+pub async fn get_engine_status(app: &AppHandle) -> EngineStatus {
+    let yt_path = resolve_binary(app, "yt-dlp");
+    let ff_path = resolve_binary(app, "ffmpeg");
+    let data_dir = resolve_data_dir(app);
 
-    if let Ok(exe) = env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            dirs_list.push(exe_dir.join("bin"));
-            dirs_list.push(exe_dir.to_path_buf());
-            dirs_list.push(exe_dir.join("portable").join("ffmpeg").join("bin"));
+    let mut yt_version = None;
+    if let Some(ref p) = yt_path {
+        let mut cmd = Command::new(p);
+        cmd.arg("--version")
+            .env("PYTHONIOENCODING", "utf-8")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        apply_no_window(&mut cmd);
+        if let Ok(out) = cmd.output().await {
+            if out.status.success() {
+                let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !v.is_empty() {
+                    yt_version = Some(v);
+                }
+            }
         }
     }
 
-    if let Ok(res_dir) = app.path().resource_dir() {
-        dirs_list.push(res_dir.join("bin"));
-        dirs_list.push(res_dir);
+    EngineStatus {
+        yt_dlp_ready: yt_path.is_some(),
+        ffmpeg_ready: ff_path.is_some(),
+        yt_dlp_version: yt_version,
+        yt_dlp_path: yt_path.map(|p| p.to_string_lossy().to_string()),
+        ffmpeg_path: ff_path.map(|p| p.to_string_lossy().to_string()),
+        is_portable: is_portable_mode(),
+        data_dir: data_dir.to_string_lossy().to_string(),
     }
-
-    if let Ok(data_dir) = app.path().app_data_dir() {
-        dirs_list.push(data_dir.join("bin"));
-    }
-
-    // Útil em modo de desenvolvimento (`cargo tauri dev`)
-    if let Ok(cwd) = env::current_dir() {
-        dirs_list.push(cwd.join("bin"));
-        dirs_list.push(cwd.join("src-tauri").join("bin"));
-    }
-
-    dirs_list
 }
 
-pub fn find_binary(app: &AppHandle, base_name: &str) -> Option<PathBuf> {
-    let exe_name = if cfg!(target_os = "windows") {
-        format!("{}.exe", base_name)
+pub async fn update_yt_dlp(app: &AppHandle) -> Result<String, String> {
+    let yt_path = resolve_binary(app, "yt-dlp")
+        .ok_or_else(|| "Binário yt-dlp não encontrado para atualização.".to_string())?;
+
+    let mut cmd = Command::new(&yt_path);
+    cmd.arg("-U")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
+
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Falha ao executar yt-dlp -U: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    if out.status.success() {
+        Ok(if stdout.is_empty() {
+            "yt-dlp atualizado com sucesso!".to_string()
+        } else {
+            stdout
+        })
     } else {
-        base_name.to_string()
-    };
-
-    for dir in candidate_dirs(app) {
-        let candidate = dir.join(&exe_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+        Err(if stderr.is_empty() { stdout } else { stderr })
     }
-
-    find_in_path(&exe_name)
-}
-
-pub fn sanitize_title(raw: &str) -> String {
-    let url_re = regex::Regex::new(r"https?://\S+").unwrap();
-    let without_urls = url_re.replace_all(raw, "");
-    let multi_space = regex::Regex::new(r"\s+").unwrap();
-    let cleaned = multi_space.replace_all(without_urls.trim(), " ").to_string();
-    if cleaned.is_empty() {
-        raw.trim().to_string()
-    } else {
-        cleaned
-    }
-}
-
-pub fn is_video_ext(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_lowercase())
-            .as_deref(),
-        Some("mp4" | "mkv" | "webm" | "mov" | "avi")
-    )
-}
-
-pub fn is_supported_media_ext(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_lowercase())
-            .as_deref(),
-        Some("mp3" | "m4a" | "flac" | "wav" | "opus" | "ogg" | "mp4" | "mkv" | "webm" | "mov")
-    )
 }

@@ -1,26 +1,42 @@
 /** @type {import('tailwindcss').Config} */
 export default {
   content: ["./index.html", "./src/**/*.{js,ts,jsx,tsx}"],
+  darkMode: ["class", '[data-theme="dark"]'],
   theme: {
     extend: {
+      fontFamily: {
+        sans: [
+          "-apple-system",
+          "BlinkMacSystemFont",
+          '"SF Pro Display"',
+          '"SF Pro Text"',
+          '"Inter"',
+          '"Segoe UI"',
+          "system-ui",
+          "sans-serif",
+        ],
+        mono: [
+          '"SF Mono"',
+          "ui-monospace",
+          "SFMono-Regular",
+          "Menlo",
+          "Monaco",
+          "Consolas",
+          "monospace",
+        ],
+      },
       colors: {
-        obsidian: {
-          950: "#07090d",
-          900: "#0b0e14",
-          850: "#10141d",
-          800: "#151b26",
-          700: "#1e2636",
-          600: "#2a354a",
-        },
         accent: {
-          400: "#60a5fa",
-          500: "#3b82f6",
-          600: "#2563eb",
+          DEFAULT: "#007AFF",
+          hover: "#0066D6",
+          soft: "rgba(0, 122, 255, 0.12)",
         },
       },
-      fontFamily: {
-        sans: ['"Inter"', '"Segoe UI"', "system-ui", "sans-serif"],
-        mono: ['"JetBrains Mono"', '"Cascadia Code"', '"Consolas"', "monospace"],
+      borderRadius: {
+        "glass-sm": "12px",
+        "glass-md": "18px",
+        "glass-lg": "24px",
+        "glass-xl": "30px",
       },
     },
   },

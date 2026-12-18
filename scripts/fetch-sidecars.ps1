@@ -1,23 +1,23 @@
 $ErrorActionPreference = "Stop"
-$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$BinDir = Join-Path $Root "src-tauri\bin"
-$TmpDir = Join-Path $Root "_tmp_sidecars"
+$binDir = Join-Path $PSScriptRoot "..\src-tauri\bin"
+New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
-New-Item -ItemType Directory -Force -Path $BinDir, $TmpDir | Out-Null
+Write-Host "Baixando yt-dlp.exe..."
+Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile (Join-Path $binDir "yt-dlp.exe")
 
-Write-Host "[1/2] Baixando yt-dlp.exe oficial..." -ForegroundColor Cyan
-Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile (Join-Path $BinDir "yt-dlp.exe")
+Write-Host "Baixando FFmpeg essentials..."
+$ffZip = Join-Path $env:TEMP "ffmpeg-essentials.zip"
+$ffExtract = Join-Path $env:TEMP "ffmpeg-extract"
+Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffZip
+if (Test-Path $ffExtract) { Remove-Item -Recurse -Force $ffExtract }
+Expand-Archive -Path $ffZip -DestinationPath $ffExtract -Force
 
-Write-Host "[2/2] Baixando FFmpeg essentials (Windows x64)..." -ForegroundColor Cyan
-$FfZip = Join-Path $TmpDir "ffmpeg.zip"
-Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $FfZip
-$FfExtract = Join-Path $TmpDir "ffmpeg_out"
-Expand-Archive -Path $FfZip -DestinationPath $FfExtract -Force
-$SrcBin = Get-ChildItem -Path $FfExtract -Recurse -Directory -Filter "bin" | Select-Object -First 1
-if ($SrcBin) {
-    Copy-Item -Path (Join-Path $SrcBin.FullName "ffmpeg.exe") -Destination $BinDir -Force
-    Copy-Item -Path (Join-Path $SrcBin.FullName "ffprobe.exe") -Destination $BinDir -Force
-}
+$ffmpegExe = Get-ChildItem -Path $ffExtract -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+$ffprobeExe = Get-ChildItem -Path $ffExtract -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
 
-Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
-Write-Host "Sidecars prontos em src-tauri\bin\!" -ForegroundColor Green
+if ($ffmpegExe) { Copy-Item $ffmpegExe.FullName -Destination (Join-Path $binDir "ffmpeg.exe") -Force }
+if ($ffprobeExe) { Copy-Item $ffprobeExe.FullName -Destination (Join-Path $binDir "ffprobe.exe") -Force }
+
+Remove-Item -Force $ffZip -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force $ffExtract -ErrorAction SilentlyContinue
+Write-Host "Sidecars prontos em $binDir"

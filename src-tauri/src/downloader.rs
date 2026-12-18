@@ -1,22 +1,18 @@
-use crate::binaries::{find_binary, is_video_ext, sanitize_title};
-use crate::db;
-use crate::models::{DownloadProgressEvent, DownloadTask, MediaItem};
-use crate::AppState;
-use chrono::Utc;
-use regex::Regex;
-use serde_json::Value;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use chrono::Utc;
+use regex::Regex;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
 
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+use crate::binaries::{apply_no_window, default_download_dir, resolve_binary};
+use crate::models::{DownloadRequest, DownloadTask, MediaItem};
+use crate::AppState;
 
 pub struct DownloadManager {
     pub tasks: Mutex<Vec<DownloadTask>>,
@@ -29,549 +25,477 @@ impl DownloadManager {
         Self {
             tasks: Mutex::new(Vec::new()),
             active_pids: Mutex::new(HashMap::new()),
-            semaphore: Arc::new(Semaphore::new(max_concurrent.clamp(1, 4))),
+            semaphore: Arc::new(Semaphore::new(max_concurrent.clamp(1, 6))),
         }
     }
 }
 
-pub async fn enqueue_task(
-    app: AppHandle,
-    url: String,
-    title_hint: Option<String>,
-    format: String,
-    quality: String,
-    playlist_id: Option<String>,
-) -> Result<DownloadTask, String> {
-    let trimmed_url = url.trim().to_string();
-    if trimmed_url.is_empty() {
-        return Err("Informe uma URL válida.".into());
+async fn update_and_emit(app: &AppHandle, task_id: &str, mutator: impl FnOnce(&mut DownloadTask)) {
+    let snapshot = {
+        let state = app.state::<AppState>();
+        let mut guard = state.downloads.tasks.lock().await;
+        let updated = if let Some(t) = guard.iter_mut().find(|t| t.id == task_id) {
+            mutator(t);
+            Some(t.clone())
+        } else {
+            None
+        };
+        updated
+    };
+    if let Some(task) = snapshot {
+        let _ = app.emit("download-progress", &task);
+    }
+}
+
+pub async fn enqueue_download(app: AppHandle, req: DownloadRequest) -> Result<DownloadTask, String> {
+    let url = req.url.trim().to_string();
+    if url.is_empty() {
+        return Err("URL inválida para download.".to_string());
     }
 
     let task = DownloadTask {
         id: Uuid::new_v4().to_string(),
-        url: trimmed_url.clone(),
-        title: title_hint.unwrap_or_else(|| trimmed_url.clone()),
-        format: format.to_lowercase(),
-        quality: quality.to_lowercase(),
-        playlist_id,
+        url: url.clone(),
+        title: req
+            .title
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Preparando download...".to_string()),
+        channel: req
+            .channel
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "PulseDeck".to_string()),
+        thumbnail_url: req.thumbnail_url.clone(),
+        format: req.format.clone(),
         status: "queued".to_string(),
         progress: 0.0,
-        speed: "—".to_string(),
-        eta: "—".to_string(),
-        logs: vec!["Adicionado à fila...".to_string()],
+        speed: String::new(),
+        eta: String::new(),
+        total_size: String::new(),
+        file_path: None,
         error: None,
-        media_id: None,
+        created_at: Utc::now().to_rfc3339(),
     };
 
     {
         let state = app.state::<AppState>();
-        let mut tasks = state.downloads.tasks.lock().await;
-        tasks.insert(0, task.clone());
+        let mut guard = state.downloads.tasks.lock().await;
+        guard.insert(0, task.clone());
     }
+    let _ = app.emit("download-progress", &task);
 
-    let task_clone = task.clone();
     let app_clone = app.clone();
+    let task_id = task.id.clone();
+    let req_duration = req.duration.unwrap_or(0);
+
     tokio::spawn(async move {
-        run_download_task(app_clone, task_clone).await;
+        run_download_worker(app_clone, task_id, req, req_duration).await;
     });
 
     Ok(task)
 }
 
-async fn emit_update(
-    app: &AppHandle,
-    task_id: &str,
-    status: &str,
-    progress: f32,
-    speed: &str,
-    eta: &str,
-    title: Option<String>,
-    log_line: Option<String>,
-    error: Option<String>,
-    media_id: Option<String>,
+async fn run_download_worker(
+    app: AppHandle,
+    task_id: String,
+    req: DownloadRequest,
+    hint_duration: u64,
 ) {
-    {
+    let semaphore = {
         let state = app.state::<AppState>();
-        let mut tasks = state.downloads.tasks.lock().await;
-        if let Some(t) = tasks.iter_mut().find(|x| x.id == task_id) {
-            t.status = status.to_string();
-            t.progress = progress;
-            t.speed = speed.to_string();
-            t.eta = eta.to_string();
-            if let Some(ref new_title) = title {
-                t.title = new_title.clone();
-            }
-            if let Some(ref line) = log_line {
-                t.logs.push(line.clone());
-                if t.logs.len() > 200 {
-                    let excess = t.logs.len() - 200;
-                    t.logs.drain(0..excess);
-                }
-            }
-            if error.is_some() {
-                t.error = error.clone();
-            }
-            if media_id.is_some() {
-                t.media_id = media_id.clone();
-            }
-        }
-    }
-
-    let _ = app.emit(
-        "download-progress",
-        DownloadProgressEvent {
-            task_id: task_id.to_string(),
-            status: status.to_string(),
-            progress,
-            speed: speed.to_string(),
-            eta: eta.to_string(),
-            title,
-            log_line,
-            error,
-            media_id,
-        },
-    );
-}
-
-async fn fetch_metadata(ytdlp: &Path, url: &str) -> Option<(String, String, f64)> {
-    let mut cmd = Command::new(ytdlp);
-    cmd.args(["--dump-single-json", "--no-warnings", "--no-playlist", url]);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let out = cmd.output().await.ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let artist = val
-        .get("artist")
-        .or_else(|| val.get("channel"))
-        .or_else(|| val.get("uploader"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("Desconhecido")
-        .to_string();
-    let duration = val.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    Some((title, artist, duration))
-}
-
-async fn run_download_task(app: AppHandle, task: DownloadTask) {
-    let permit = {
-        let state = app.state::<AppState>();
-        let sem = state.downloads.semaphore.clone();
-        match sem.acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => return,
-        }
+        let sem = Arc::clone(&state.downloads.semaphore);
+        sem
     };
 
-    // Verifica se foi cancelado enquanto estava na fila
-    {
+    let _permit = match semaphore.acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+
+    // Check if cancelled while queued
+    let is_cancelled = {
         let state = app.state::<AppState>();
-        let tasks = state.downloads.tasks.lock().await;
-        if let Some(t) = tasks.iter().find(|x| x.id == task.id) {
-            if t.status == "cancelled" {
-                drop(permit);
-                return;
-            }
-        }
+        let guard = state.downloads.tasks.lock().await;
+        let cancelled = guard
+            .iter()
+            .find(|t| t.id == task_id)
+            .map(|t| t.status == "cancelled")
+            .unwrap_or(true);
+        cancelled
+    };
+    if is_cancelled {
+        return;
     }
 
-    let ytdlp = match find_binary(&app, "yt-dlp") {
+    let yt_path = match resolve_binary(&app, "yt-dlp") {
         Some(p) => p,
         None => {
-            emit_update(
-                &app,
-                &task.id,
-                "error",
-                0.0,
-                "—",
-                "—",
-                None,
-                Some("Erro: yt-dlp não encontrado.".into()),
-                Some("Binário yt-dlp não encontrado em bin/ ou no PATH.".into()),
-                None,
-            )
+            update_and_emit(&app, &task_id, |t| {
+                t.status = "error".to_string();
+                t.error = Some("Binário yt-dlp não encontrado.".to_string());
+            })
             .await;
-            drop(permit);
             return;
         }
     };
 
-    let ffmpeg = find_binary(&app, "ffmpeg");
-
-    let (download_dir, clean_titles) = {
+    let ff_path = resolve_binary(&app, "ffmpeg");
+    let fallback_dir = default_download_dir(&app).to_string_lossy().to_string();
+    let settings = {
         let state = app.state::<AppState>();
-        let conn = state.db.lock().unwrap();
-        let settings = db::get_settings(&conn, &state.paths.default_downloads_dir.to_string_lossy());
-        (PathBuf::from(settings.download_dir), settings.clean_titles)
+        let s = state.db.get_settings(&fallback_dir).unwrap_or_else(|_| {
+            crate::models::AppSettings {
+                download_dir: fallback_dir.clone(),
+                default_format: "mp3".to_string(),
+                max_concurrent: 3,
+                theme: "light".to_string(),
+                glass_intensity: "balanced".to_string(),
+                reduce_motion: false,
+                embed_thumbnail: true,
+            }
+        });
+        s
     };
-    let _ = std::fs::create_dir_all(&download_dir);
 
-    emit_update(
-        &app,
-        &task.id,
-        "downloading",
-        2.0,
-        "—",
-        "Obtendo metadados...",
-        None,
-        Some("Extraindo metadados da mídia...".into()),
-        None,
-        None,
-    )
+    let out_dir = Path::new(&settings.download_dir);
+    let _ = std::fs::create_dir_all(out_dir);
+    let output_template = out_dir
+        .join("%(title).140B [%(id)s].%(ext)s")
+        .to_string_lossy()
+        .to_string();
+
+    update_and_emit(&app, &task_id, |t| {
+        t.status = "downloading".to_string();
+        t.progress = 1.0;
+    })
     .await;
 
-    let mut resolved_title = task.title.clone();
-    let mut resolved_artist = "Desconhecido".to_string();
-    let mut resolved_duration = 0.0f64;
+    let mut args: Vec<String> = vec![
+        "--newline".to_string(),
+        "--progress".to_string(),
+        "--no-playlist".to_string(),
+        "--concurrent-fragments".to_string(),
+        "6".to_string(),
+        "--encoding".to_string(),
+        "utf-8".to_string(),
+        "--windows-filenames".to_string(),
+        "--print".to_string(),
+        "before_dl:PULSEDECK_META:%(title)s|||%(channel,uploader)s|||%(duration)s|||%(thumbnail)s".to_string(),
+        "--print".to_string(),
+        "after_move:PULSEDECK_FILE:%(filepath)s".to_string(),
+        "-o".to_string(),
+        output_template,
+    ];
 
-    if let Some((raw_t, art, dur)) = fetch_metadata(&ytdlp, &task.url).await {
-        if !raw_t.is_empty() {
-            resolved_title = if clean_titles {
-                sanitize_title(&raw_t)
-            } else {
-                raw_t
-            };
-        }
-        resolved_artist = art;
-        resolved_duration = dur;
-
-        emit_update(
-            &app,
-            &task.id,
-            "downloading",
-            5.0,
-            "—",
-            "—",
-            Some(resolved_title.clone()),
-            Some(format!("Título identificado: {} — {}", resolved_title, resolved_artist)),
-            None,
-            None,
-        )
-        .await;
-    }
-
-    // Template seguro de arquivo + captura de caminho final via --print after_move:filepath
-    let output_template = download_dir.join("%(title).120B [%(id)s].%(ext)s");
-    let mut cmd = Command::new(&ytdlp);
-    cmd.args([
-        "--newline",
-        "--no-playlist",
-        "--windows-filenames",
-        "--write-thumbnail",
-        "--convert-thumbnails",
-        "jpg",
-        "--print",
-        "after_move:PULSEDECK_FILEPATH:%(filepath)s",
-        "-o",
-        &output_template.to_string_lossy(),
-    ]);
-
-    if let Some(ref ff) = ffmpeg {
-        if let Some(parent) = ff.parent() {
-            cmd.args(["--ffmpeg-location", &parent.to_string_lossy()]);
+    if let Some(ref ffp) = ff_path {
+        if let Some(parent) = ffp.parent() {
+            args.push("--ffmpeg-location".to_string());
+            args.push(parent.to_string_lossy().to_string());
         }
     }
 
-    match task.format.as_str() {
+    let is_audio = matches!(req.format.as_str(), "mp3" | "m4a");
+    match req.format.as_str() {
         "mp3" => {
-            let quality_arg = match task.quality.as_str() {
-                "192" => "192K",
-                "128" => "128K",
-                _ => "320K",
-            };
-            cmd.args([
-                "-x",
-                "--audio-format",
-                "mp3",
-                "--audio-quality",
-                quality_arg,
-                "--embed-thumbnail",
-                "--add-metadata",
+            args.extend([
+                "-x".to_string(),
+                "--audio-format".to_string(),
+                "mp3".to_string(),
+                "--audio-quality".to_string(),
+                "0".to_string(),
+                "--embed-metadata".to_string(),
+            ]);
+            if settings.embed_thumbnail && ff_path.is_some() {
+                args.push("--embed-thumbnail".to_string());
+            }
+        }
+        "m4a" => {
+            args.extend([
+                "-x".to_string(),
+                "--audio-format".to_string(),
+                "m4a".to_string(),
+                "--audio-quality".to_string(),
+                "0".to_string(),
+                "--embed-metadata".to_string(),
+            ]);
+            if settings.embed_thumbnail && ff_path.is_some() {
+                args.push("--embed-thumbnail".to_string());
+            }
+        }
+        "mp4_720" => {
+            args.extend([
+                "-f".to_string(),
+                "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]".to_string(),
+                "--merge-output-format".to_string(),
+                "mp4".to_string(),
             ]);
         }
-        "flac" => {
-            cmd.args([
-                "-x",
-                "--audio-format",
-                "flac",
-                "--embed-thumbnail",
-                "--add-metadata",
+        "mp4_best" => {
+            args.extend([
+                "-f".to_string(),
+                "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best".to_string(),
+                "--merge-output-format".to_string(),
+                "mp4".to_string(),
             ]);
         }
         _ => {
-            let fmt_selector = match task.quality.as_str() {
-                "720" => "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b[height<=720]/b",
-                "1080" => "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b[height<=1080]/b",
-                _ => "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
-            };
-            cmd.args(["-f", fmt_selector, "--merge-output-format", "mp4"]);
+            // mp4_1080 default
+            args.extend([
+                "-f".to_string(),
+                "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]".to_string(),
+                "--merge-output-format".to_string(),
+                "mp4".to_string(),
+            ]);
         }
     }
 
-    cmd.arg(&task.url);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    args.push(req.url.trim().to_string());
 
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut cmd = Command::new(&yt_path);
+    cmd.args(&args)
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            emit_update(
-                &app,
-                &task.id,
-                "error",
-                0.0,
-                "—",
-                "—",
-                None,
-                Some(format!("Falha ao iniciar processo: {e}")),
-                Some(e.to_string()),
-                None,
-            )
+            update_and_emit(&app, &task_id, |t| {
+                t.status = "error".to_string();
+                t.error = Some(format!("Erro ao iniciar download: {}", e));
+            })
             .await;
-            drop(permit);
             return;
         }
     };
 
     if let Some(pid) = child.id() {
         let state = app.state::<AppState>();
-        state.downloads.active_pids.lock().await.insert(task.id.clone(), pid);
+        state.downloads.active_pids.lock().await.insert(task_id.clone(), pid);
     }
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let pct_re = Regex::new(r"\[download\]\s+(\d+(?:\.\d+)?)%").unwrap();
-    let speed_re = Regex::new(r"at\s+(\S+/s)").unwrap();
-    let eta_re = Regex::new(r"ETA\s+(\S+)").unwrap();
+    let stderr_handle = tokio::spawn(async move {
+        let mut lines = Vec::new();
+        if let Some(se) = stderr {
+            let mut reader = BufReader::new(se).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if !line.trim().is_empty() {
+                    lines.push(line);
+                }
+            }
+        }
+        lines.join("
+")
+    });
 
-    let mut final_filepath: Option<String> = None;
-    let mut last_error_line = String::new();
+    let progress_re = Regex::new(
+        r"\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+~?(\S+)(?:\s+at\s+(\S+))?(?:\s+ETA\s+(\S+))?",
+    )
+    .ok();
 
-    if let Some(out) = stdout {
-        let mut reader = BufReader::new(out).lines();
+    let mut final_file_path: Option<String> = None;
+    let mut meta_title = req.title.clone().unwrap_or_default();
+    let mut meta_channel = req.channel.clone().unwrap_or_default();
+    let mut meta_duration = hint_duration;
+    let mut meta_thumb = req.thumbnail_url.clone();
+
+    if let Some(so) = stdout {
+        let mut reader = BufReader::new(so).lines();
         while let Ok(Some(line)) = reader.next_line().await {
             let trimmed = line.trim();
-            if trimmed.is_empty() {
+            if let Some(rest) = trimmed.strip_prefix("PULSEDECK_META:") {
+                let parts: Vec<&str> = rest.split("|||").collect();
+                if parts.len() >= 4 {
+                    if !parts[0].is_empty() && parts[0] != "NA" {
+                        meta_title = parts[0].to_string();
+                    }
+                    if !parts[1].is_empty() && parts[1] != "NA" {
+                        meta_channel = parts[1].to_string();
+                    }
+                    if let Ok(d) = parts[2].parse::<f64>() {
+                        meta_duration = d.max(0.0).round() as u64;
+                    }
+                    if parts[3].starts_with("http") {
+                        meta_thumb = Some(parts[3].to_string());
+                    }
+                    let t_c = meta_title.clone();
+                    let ch_c = meta_channel.clone();
+                    let th_c = meta_thumb.clone();
+                    update_and_emit(&app, &task_id, |t| {
+                        if !t_c.is_empty() {
+                            t.title = t_c;
+                        }
+                        if !ch_c.is_empty() {
+                            t.channel = ch_c;
+                        }
+                        if th_c.is_some() {
+                            t.thumbnail_url = th_c;
+                        }
+                    })
+                    .await;
+                }
                 continue;
             }
-            if let Some(fp) = trimmed.strip_prefix("PULSEDECK_FILEPATH:") {
-                final_filepath = Some(fp.trim().to_string());
+
+            if let Some(rest) = trimmed.strip_prefix("PULSEDECK_FILE:") {
+                let p = rest.trim();
+                if !p.is_empty() {
+                    final_file_path = Some(p.to_string());
+                }
                 continue;
             }
 
-            let mut status = "downloading";
-            let mut progress = 0.0f32;
-            let mut speed = "—".to_string();
-            let mut eta = "—".to_string();
-
-            if let Some(cap) = pct_re.captures(trimmed) {
-                progress = cap[1].parse::<f32>().unwrap_or(0.0);
-                if let Some(sc) = speed_re.captures(trimmed) {
-                    speed = sc[1].to_string();
-                }
-                if let Some(ec) = eta_re.captures(trimmed) {
-                    eta = ec[1].to_string();
-                }
-            } else if trimmed.contains("[ExtractAudio]") || trimmed.contains("[Merger]") || trimmed.contains("[EmbedThumbnail]") {
-                status = "processing";
-                progress = 96.0;
-                eta = "Convertendo (FFmpeg)...".to_string();
-            } else {
-                // Mantém progresso atual se for apenas log informativo
-                let state = app.state::<AppState>();
-                let tasks = state.downloads.tasks.lock().await;
-                if let Some(t) = tasks.iter().find(|x| x.id == task.id) {
-                    progress = t.progress;
-                    speed = t.speed.clone();
-                    eta = t.eta.clone();
-                }
+            if trimmed.starts_with("[ExtractAudio]")
+                || trimmed.starts_with("[Merger]")
+                || trimmed.starts_with("[Metadata]")
+                || trimmed.starts_with("[EmbedThumbnail]")
+            {
+                update_and_emit(&app, &task_id, |t| {
+                    t.status = "processing".to_string();
+                    t.progress = 99.0;
+                    t.speed = "Convertendo".to_string();
+                    t.eta = "quase lá".to_string();
+                })
+                .await;
+                continue;
             }
 
-            emit_update(
-                &app,
-                &task.id,
-                status,
-                progress,
-                &speed,
-                &eta,
-                None,
-                Some(trimmed.to_string()),
-                None,
-                None,
-            )
-            .await;
+            if let Some(ref re) = progress_re {
+                if let Some(caps) = re.captures(trimmed) {
+                    let pct = caps
+                        .get(1)
+                        .and_then(|m| m.as_str().parse::<f64>().ok())
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 99.5);
+                    let size = caps.get(2).map(|m| m.as_str().to_string()).unwrap_or_default();
+                    let speed = caps.get(3).map(|m| m.as_str().to_string()).unwrap_or_default();
+                    let eta = caps.get(4).map(|m| m.as_str().to_string()).unwrap_or_default();
+                    update_and_emit(&app, &task_id, |t| {
+                        t.status = "downloading".to_string();
+                        t.progress = pct;
+                        t.total_size = size;
+                        t.speed = speed;
+                        t.eta = eta;
+                    })
+                    .await;
+                }
+            }
         }
     }
 
-    if let Some(err) = stderr {
-        let mut reader = BufReader::new(err).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                last_error_line = trimmed.to_string();
-                emit_update(
-                    &app,
-                    &task.id,
-                    "downloading",
-                    95.0,
-                    "—",
-                    "—",
-                    None,
-                    Some(format!("[stderr] {}", trimmed)),
-                    None,
-                    None,
-                )
+    let exit_status = child.wait().await;
+    let stderr_text = stderr_handle.await.unwrap_or_default();
+
+    {
+        let state = app.state::<AppState>();
+        let _removed = state.downloads.active_pids.lock().await.remove(&task_id);
+    }
+
+    // Check if cancelled by user
+    let was_cancelled = {
+        let state = app.state::<AppState>();
+        let guard = state.downloads.tasks.lock().await;
+        let c = guard
+            .iter()
+            .find(|t| t.id == task_id)
+            .map(|t| t.status == "cancelled")
+            .unwrap_or(false);
+        c
+    };
+    if was_cancelled {
+        return;
+    }
+
+    match exit_status {
+        Ok(st) if st.success() => {
+            if let Some(fp) = final_file_path {
+                let path = Path::new(&fp);
+                let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or(if is_audio { "mp3" } else { "mp4" })
+                    .to_lowercase();
+                let media_type = if matches!(ext.as_str(), "mp3" | "m4a" | "opus" | "wav" | "flac" | "ogg") {
+                    "audio"
+                } else {
+                    "video"
+                };
+                let title_final = if !meta_title.is_empty() {
+                    meta_title
+                } else {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Mídia Baixada")
+                        .to_string()
+                };
+
+                let media_item = MediaItem {
+                    id: Uuid::new_v4().to_string(),
+                    title: title_final.clone(),
+                    channel: if meta_channel.is_empty() {
+                        "PulseDeck".to_string()
+                    } else {
+                        meta_channel
+                    },
+                    duration: meta_duration,
+                    file_path: fp.clone(),
+                    thumbnail_url: meta_thumb,
+                    source_url: Some(req.url.trim().to_string()),
+                    media_type: media_type.to_string(),
+                    format: ext,
+                    file_size,
+                    is_favorite: false,
+                    play_count: 0,
+                    created_at: Utc::now().to_rfc3339(),
+                };
+
+                {
+                    let state = app.state::<AppState>();
+                    let _ = state.db.insert_media(&media_item);
+                }
+
+                update_and_emit(&app, &task_id, |t| {
+                    t.status = "completed".to_string();
+                    t.progress = 100.0;
+                    t.speed = String::new();
+                    t.eta = "Concluído".to_string();
+                    t.file_path = Some(fp);
+                    t.title = title_final;
+                })
+                .await;
+
+                let _ = app.emit("download-completed", &media_item);
+            } else {
+                update_and_emit(&app, &task_id, |t| {
+                    t.status = "completed".to_string();
+                    t.progress = 100.0;
+                    t.eta = "Concluído".to_string();
+                })
                 .await;
             }
         }
-    }
-
-    let status_exit = child.wait().await;
-    {
-        let state = app.state::<AppState>();
-        state.downloads.active_pids.lock().await.remove(&task.id);
-    }
-
-    // Checa se o usuário cancelou manualmente
-    {
-        let state = app.state::<AppState>();
-        let tasks = state.downloads.tasks.lock().await;
-        if let Some(t) = tasks.iter().find(|x| x.id == task.id) {
-            if t.status == "cancelled" {
-                drop(permit);
-                return;
-            }
-        }
-    }
-
-    match status_exit {
-        Ok(exit) if exit.success() => {
-            let mut saved_media_id: Option<String> = None;
-
-            if let Some(fp) = final_filepath {
-                let path = PathBuf::from(&fp);
-                if path.exists() {
-                    // Move thumbnail gerada ao lado do arquivo para pasta de thumbnails
-                    let mut thumb_saved: Option<String> = None;
-                    let thumb_candidate = path.with_extension("jpg");
-                    if thumb_candidate.is_file() {
-                        let state = app.state::<AppState>();
-                        let dest_thumb = state
-                            .paths
-                            .thumbnails_dir
-                            .join(format!("{}.jpg", Uuid::new_v4()));
-                        if std::fs::rename(&thumb_candidate, &dest_thumb).is_ok()
-                            || std::fs::copy(&thumb_candidate, &dest_thumb).is_ok()
-                        {
-                            let _ = std::fs::remove_file(&thumb_candidate);
-                            thumb_saved = Some(dest_thumb.to_string_lossy().to_string());
-                        }
-                    }
-
-                    let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or(&task.format)
-                        .to_lowercase();
-
-                    let final_title = if resolved_title == task.url {
-                        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Mídia");
-                        if clean_titles {
-                            sanitize_title(stem)
-                        } else {
-                            stem.to_string()
-                        }
-                    } else {
-                        resolved_title.clone()
-                    };
-
-                    let item = MediaItem {
-                        id: Uuid::new_v4().to_string(),
-                        title: final_title,
-                        artist: resolved_artist,
-                        file_path: path.to_string_lossy().to_string(),
-                        media_type: if is_video_ext(&path) { "video" } else { "audio" }.to_string(),
-                        format: ext,
-                        duration_secs: resolved_duration,
-                        size_bytes,
-                        thumbnail_path: thumb_saved,
-                        source_url: Some(task.url.clone()),
-                        added_at: Utc::now().to_rfc3339(),
-                    };
-
-                    let state = app.state::<AppState>();
-                    let conn = state.db.lock().unwrap();
-                    if let Ok(mid) = db::upsert_media_item(&conn, &item) {
-                        if let Some(ref pl_id) = task.playlist_id {
-                            if !pl_id.is_empty() && pl_id != "ALL" {
-                                let _ = db::add_to_playlist(&conn, pl_id, &mid);
-                            }
-                        }
-                        saved_media_id = Some(mid);
-                    }
-                }
-            }
-
-            emit_update(
-                &app,
-                &task.id,
-                "completed",
-                100.0,
-                "—",
-                "Concluído",
-                None,
-                Some("Download finalizado e adicionado à biblioteca.".into()),
-                None,
-                saved_media_id,
-            )
-            .await;
-            let _ = app.emit("library-updated", ());
-        }
-        Ok(exit) => {
-            let msg = if last_error_line.is_empty() {
-                format!("yt-dlp encerrou com código {}", exit.code().unwrap_or(-1))
-            } else {
-                last_error_line
-            };
-            emit_update(
-                &app,
-                &task.id,
-                "error",
-                0.0,
-                "—",
-                "—",
-                None,
-                Some(format!("Falha: {msg}")),
-                Some(msg),
-                None,
-            )
-            .await;
-        }
-        Err(e) => {
-            emit_update(
-                &app,
-                &task.id,
-                "error",
-                0.0,
-                "—",
-                "—",
-                None,
-                Some(format!("Erro ao aguardar processo: {e}")),
-                Some(e.to_string()),
-                None,
-            )
+        _ => {
+            let short_err = stderr_text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("Falha ao concluir o download.")
+                .to_string();
+            update_and_emit(&app, &task_id, |t| {
+                t.status = "error".to_string();
+                t.error = Some(short_err);
+                t.speed = String::new();
+                t.eta = String::new();
+            })
             .await;
         }
     }
-
-    drop(permit);
 }
 
 pub async fn cancel_task(app: &AppHandle, task_id: &str) -> Result<(), String> {
@@ -584,30 +508,40 @@ pub async fn cancel_task(app: &AppHandle, task_id: &str) -> Result<(), String> {
     if let Some(pid) = pid_opt {
         #[cfg(target_os = "windows")]
         {
-            let mut killer = Command::new("taskkill");
-            killer.args(["/PID", &pid.to_string(), "/T", "/F"]);
-            killer.creation_flags(CREATE_NO_WINDOW);
-            let _ = killer.output().await;
+            let mut cmd = Command::new("taskkill");
+            cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+            apply_no_window(&mut cmd);
+            let _ = cmd.status().await;
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = Command::new("kill").args(["-9", &pid.to_string()]).output().await;
+            let mut cmd = Command::new("kill");
+            cmd.args(["-9", &pid.to_string()]);
+            let _ = cmd.status().await;
         }
     }
 
-    emit_update(
-        app,
-        task_id,
-        "cancelled",
-        0.0,
-        "—",
-        "Cancelado",
-        None,
-        Some("Download cancelado pelo usuário.".into()),
-        None,
-        None,
-    )
+    update_and_emit(app, task_id, |t| {
+        t.status = "cancelled".to_string();
+        t.speed = String::new();
+        t.eta = "Cancelado".to_string();
+    })
     .await;
 
     Ok(())
+}
+
+pub async fn list_tasks(app: &AppHandle) -> Vec<DownloadTask> {
+    let state = app.state::<AppState>();
+    let guard = state.downloads.tasks.lock().await;
+    let list = guard.clone();
+    list
+}
+
+pub async fn clear_finished_tasks(app: &AppHandle) -> Vec<DownloadTask> {
+    let state = app.state::<AppState>();
+    let mut guard = state.downloads.tasks.lock().await;
+    guard.retain(|t| matches!(t.status.as_str(), "queued" | "downloading" | "processing"));
+    let list = guard.clone();
+    list
 }

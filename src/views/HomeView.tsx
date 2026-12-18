@@ -1,212 +1,448 @@
 import React, { useState } from "react";
-import { Download, Play, Sparkles, Music, Film, Link2 } from "lucide-react";
-import { MediaItem, Playlist } from "../types/media";
-import { formatBytes, toAssetUrl } from "../lib/format";
+import { AnimatePresence, motion } from "framer-motion";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  Link2,
+  Clipboard,
+  Download,
+  Loader2,
+  Music,
+  Film,
+  Play,
+  Sparkles,
+  Clock,
+  Heart,
+  Layers,
+  Search,
+} from "lucide-react";
+import {
+  LiquidButton,
+  LiquidCard,
+  LiquidSegmentedControl,
+} from "../components/LiquidPrimitives";
+import {
+  APPLE_SPRING,
+  APPLE_SPRING_GENTLE,
+  STAGGER_CONTAINER,
+  STAGGER_ITEM,
+} from "../lib/motion";
+import { formatDuration, formatViews, isLikelyUrl } from "../lib/format";
+import type {
+  DownloadFormat,
+  DownloadRequest,
+  MediaItem,
+  UrlProbeResult,
+} from "../types/media";
 
 interface HomeViewProps {
+  defaultFormat: DownloadFormat;
   recentMedia: MediaItem[];
-  playlists: Playlist[];
-  defaultFormat: string;
-  defaultQuality: string;
-  onStartDownload: (url: string, format: string, quality: string, playlistId: string | null) => Promise<void>;
-  onPlayTrack: (track: MediaItem, queue: MediaItem[]) => void;
+  totalMediaCount: number;
+  favoritesCount: number;
+  activeDownloadsCount: number;
+  onStartDownload: (req: DownloadRequest) => Promise<void>;
+  onPlayMedia: (item: MediaItem) => void;
+  onOpenHybridSearch: (initialQuery?: string) => void;
+  onNotify: (title: string, detail?: string, tone?: "info" | "success" | "error") => void;
 }
 
+const FORMAT_OPTIONS: { value: DownloadFormat; label: string }[] = [
+  { value: "mp3", label: "MP3 320k" },
+  { value: "m4a", label: "M4A" },
+  { value: "mp4_720", label: "MP4 720p" },
+  { value: "mp4_1080", label: "MP4 1080p" },
+  { value: "mp4_best", label: "MP4 Ultra" },
+];
+
 export const HomeView: React.FC<HomeViewProps> = ({
-  recentMedia,
-  playlists,
   defaultFormat,
-  defaultQuality,
+  recentMedia,
+  totalMediaCount,
+  favoritesCount,
+  activeDownloadsCount,
   onStartDownload,
-  onPlayTrack,
+  onPlayMedia,
+  onOpenHybridSearch,
+  onNotify,
 }) => {
-  const [url, setUrl] = useState("");
-  const [format, setFormat] = useState(defaultFormat || "mp3");
-  const [quality, setQuality] = useState(defaultQuality || "320");
-  const [playlistId, setPlaylistId] = useState<string>("NONE");
+  const [inputValue, setInputValue] = useState("");
+  const [format, setFormat] = useState<DownloadFormat>(defaultFormat);
+  const [probing, setProbing] = useState(false);
+  const [probed, setProbed] = useState<UrlProbeResult | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const handleFormatChange = (newFmt: string) => {
-    setFormat(newFmt);
-    if (newFmt === "mp3") setQuality("320");
-    else if (newFmt === "mp4") setQuality("1080");
-    else setQuality("best");
+  const handlePaste = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        setInputValue(text.trim());
+        setProbed(null);
+        if (isLikelyUrl(text.trim())) {
+          runProbe(text.trim());
+        }
+      }
+    } catch {
+      onNotify("Área de transferência indisponível", "Cole manualmente com Ctrl+V", "info");
+    }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const runProbe = async (targetUrl?: string) => {
+    const u = (targetUrl ?? inputValue).trim();
+    if (!isLikelyUrl(u)) return;
+    setProbing(true);
+    try {
+      const res = await invoke<UrlProbeResult>("cmd_probe_url", { url: u });
+      setProbed(res);
+    } catch (err) {
+      onNotify("Não foi possível pré-visualizar", String(err), "error");
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const handleActionSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!url.trim()) return;
+    const clean = inputValue.trim();
+    if (!clean) return;
+
+    // If user typed a song/artist name instead of a URL, send straight to Hybrid Search!
+    if (!isLikelyUrl(clean)) {
+      onOpenHybridSearch(clean);
+      return;
+    }
+
     setSubmitting(true);
     try {
-      await onStartDownload(
-        url.trim(),
+      await onStartDownload({
+        url: clean,
         format,
-        quality,
-        playlistId === "NONE" ? null : playlistId
-      );
-      setUrl("");
+        title: probed?.title ?? null,
+        channel: probed?.channel ?? null,
+        thumbnail_url: probed?.thumbnail_url ?? null,
+        duration: probed?.duration ?? null,
+      });
+      setInputValue("");
+      setProbed(null);
     } finally {
       setSubmitting(false);
     }
   };
 
-  return (
-    <div className="p-6 space-y-8 max-w-6xl mx-auto">
-      {/* Hero Quick Downloader */}
-      <section className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-obsidian-800 via-obsidian-850 to-blue-950/40 border border-obsidian-700/80 p-6 shadow-2xl">
-        <div className="flex items-center gap-2 text-xs font-semibold text-blue-400 uppercase tracking-widest mb-2">
-          <Sparkles className="w-3.5 h-3.5" />
-          Motor Nativo yt-dlp + FFmpeg
-        </div>
-        <h1 className="text-2xl font-bold text-white tracking-tight">
-          Baixe áudios e vídeos de qualquer plataforma
-        </h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Cole links do YouTube, X (Twitter), TikTok, SoundCloud, Twitch e centenas de outros sites suportados.
-        </p>
+  const isUrlInput = isLikelyUrl(inputValue);
 
-        <form onSubmit={handleSubmit} className="mt-5 space-y-3">
-          <div className="flex flex-col sm:flex-row gap-2.5">
-            <div className="flex-1 flex items-center gap-2.5 bg-obsidian-950/90 border border-obsidian-700 rounded-xl px-3.5 py-2.5 focus-within:border-blue-500 transition">
-              <Link2 className="w-4 h-4 text-slate-500 shrink-0" />
-              <input
-                type="text"
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                placeholder="https://www.youtube.com/watch?v=... ou link do X / SoundCloud..."
-                className="w-full bg-transparent text-sm text-white placeholder:text-slate-500 focus:outline-none"
+  return (
+    <div className="mx-auto flex w-full max-w-[1040px] flex-col gap-6 pb-28">
+      {/* Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4 pt-1">
+        <div>
+          <p className="text-[12px] font-semibold uppercase tracking-[0.08em] text-[var(--accent)]">
+            PulseDeck Studio
+          </p>
+          <h1 className="mt-0.5 text-[28px] font-semibold tracking-[-0.032em] text-[var(--text-primary)]">
+            Central de Mídia
+          </h1>
+        </div>
+
+        {/* Minimal Glass Metrics Strip */}
+        <div className="flex items-center gap-2">
+          <div className="liquid-glass-pill flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px]">
+            <Layers className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span className="font-semibold text-[var(--text-primary)] tabular-nums">
+              {totalMediaCount}
+            </span>
+            <span className="text-[var(--text-secondary)]">itens</span>
+          </div>
+          <div className="liquid-glass-pill flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px]">
+            <Heart className="h-3.5 w-3.5 text-[#ff375f]" />
+            <span className="font-semibold text-[var(--text-primary)] tabular-nums">
+              {favoritesCount}
+            </span>
+          </div>
+          {activeDownloadsCount > 0 && (
+            <div className="liquid-glass-pill flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px]">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-[var(--accent)]" />
+              <span className="font-semibold text-[var(--accent)] tabular-nums">
+                {activeDownloadsCount} baixando
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Hero Liquid Glass Composer */}
+      <LiquidCard elevated className="p-6">
+        <form onSubmit={handleActionSubmit} className="flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-[15.5px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+                Baixar por link ou buscar agora
+              </h2>
+              <p className="text-[12.5px] text-[var(--text-secondary)]">
+                YouTube, SoundCloud, X, Instagram, TikTok — ou digite qualquer termo para abrir a Busca Híbrida.
+              </p>
+            </div>
+          </div>
+
+          {/* Translucent Glass Input Well */}
+          <div className="liquid-well flex items-center gap-2 rounded-[18px] p-2 transition-shadow focus-within:ring-2 focus-within:ring-[var(--accent)]/35">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] bg-[var(--glass-hover-bg)] text-[var(--accent)]">
+              {isUrlInput ? <Link2 className="h-4 w-4" /> : <Search className="h-4 w-4" />}
+            </div>
+
+            <input
+              type="text"
+              value={inputValue}
+              onChange={(e) => {
+                setInputValue(e.target.value);
+                if (!e.target.value.trim()) setProbed(null);
+              }}
+              placeholder="Cole um link (https://...) ou digite o nome de uma música..."
+              className="h-10 flex-1 bg-transparent text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
+            />
+
+            <LiquidButton type="button" variant="ghost" size="sm" onClick={handlePaste}>
+              <Clipboard className="h-3.5 w-3.5" />
+              <span>Colar</span>
+            </LiquidButton>
+
+            {isUrlInput && (
+              <LiquidButton
+                type="button"
+                variant="glass"
+                size="sm"
+                disabled={probing}
+                onClick={() => runProbe()}
+              >
+                {probing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                )}
+                <span>Analisar</span>
+              </LiquidButton>
+            )}
+
+            <LiquidButton
+              type="submit"
+              variant="primary"
+              size="md"
+              disabled={!inputValue.trim() || submitting}
+            >
+              {submitting ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : isUrlInput ? (
+                <Download className="h-4 w-4" />
+              ) : (
+                <Search className="h-4 w-4" />
+              )}
+              <span>{isUrlInput ? "Baixar" : "Buscar"}</span>
+            </LiquidButton>
+          </div>
+
+          {/* Sliding Liquid Glass Format Selector */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                Formato:
+              </span>
+              <LiquidSegmentedControl
+                layoutId="home-format-pill"
+                options={FORMAT_OPTIONS}
+                value={format}
+                onChange={setFormat}
               />
             </div>
 
             <button
-              type="submit"
-              disabled={submitting || !url.trim()}
-              className="px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-lg shadow-blue-600/20 transition shrink-0"
+              type="button"
+              onClick={() => onOpenHybridSearch()}
+              className="text-[12px] font-medium text-[var(--accent)] transition-opacity hover:opacity-80"
             >
-              <Download className="w-4 h-4" />
-              {submitting ? "Enfileirando..." : "Baixar Agora"}
+              Abrir Busca Híbrida completa →
             </button>
           </div>
-
-          <div className="flex flex-wrap items-center gap-3 text-xs">
-            <div className="flex items-center gap-2">
-              <span className="text-slate-400">Formato:</span>
-              <select
-                value={format}
-                onChange={(e) => handleFormatChange(e.target.value)}
-                className="bg-obsidian-900 border border-obsidian-700 rounded-lg px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-blue-500"
-              >
-                <option value="mp3">MP3 (Áudio)</option>
-                <option value="flac">FLAC (Lossless)</option>
-                <option value="mp4">MP4 (Vídeo)</option>
-              </select>
-            </div>
-
-            {format === "mp3" && (
-              <div className="flex items-center gap-2">
-                <span className="text-slate-400">Qualidade:</span>
-                <select
-                  value={quality}
-                  onChange={(e) => setQuality(e.target.value)}
-                  className="bg-obsidian-900 border border-obsidian-700 rounded-lg px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-blue-500"
-                >
-                  <option value="320">320 kbps (Máxima)</option>
-                  <option value="192">192 kbps (Alta)</option>
-                  <option value="128">128 kbps (Compacta)</option>
-                </select>
-              </div>
-            )}
-
-            {format === "mp4" && (
-              <div className="flex items-center gap-2">
-                <span className="text-slate-400">Resolução:</span>
-                <select
-                  value={quality}
-                  onChange={(e) => setQuality(e.target.value)}
-                  className="bg-obsidian-900 border border-obsidian-700 rounded-lg px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-blue-500"
-                >
-                  <option value="best">Máxima Disponível (4K/2K)</option>
-                  <option value="1080">Full HD (1080p)</option>
-                  <option value="720">HD (720p)</option>
-                </select>
-              </div>
-            )}
-
-            <div className="flex items-center gap-2">
-              <span className="text-slate-400">Salvar na playlist:</span>
-              <select
-                value={playlistId}
-                onChange={(e) => setPlaylistId(e.target.value)}
-                className="bg-obsidian-900 border border-obsidian-700 rounded-lg px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-blue-500"
-              >
-                <option value="NONE">Apenas Biblioteca</option>
-                {playlists.map((pl) => (
-                  <option key={pl.id} value={pl.id}>
-                    {pl.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
         </form>
-      </section>
 
-      {/* Recently Added */}
-      <section className="space-y-4">
-        <div className="flex items-center justify-between">
-          <h2 className="text-lg font-bold text-white">Adicionados Recentemente</h2>
-          <span className="text-xs text-slate-500">{recentMedia.length} itens na biblioteca</span>
+        {/* Animated URL Probe Preview Card */}
+        <AnimatePresence>
+          {probed && (
+            <motion.div
+              initial={{ opacity: 0, height: 0, y: -8 }}
+              animate={{ opacity: 1, height: "auto", y: 0 }}
+              exit={{ opacity: 0, height: 0, y: -8 }}
+              transition={APPLE_SPRING_GENTLE}
+              className="overflow-hidden"
+            >
+              <div className="mt-5 flex flex-col gap-4 border-t border-[var(--glass-divider)] pt-5 sm:flex-row sm:items-center">
+                <div className="relative h-24 w-44 shrink-0 overflow-hidden rounded-[14px] bg-[var(--glass-well-bg)] shadow-md">
+                  {probed.thumbnail_url ? (
+                    <img
+                      src={probed.thumbnail_url}
+                      alt={probed.title}
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center text-[var(--text-tertiary)]">
+                      <Film className="h-7 w-7" />
+                    </div>
+                  )}
+                  {probed.duration > 0 && (
+                    <span className="absolute bottom-1.5 right-1.5 rounded-md bg-black/65 px-1.5 py-0.5 text-[10.5px] font-medium text-white backdrop-blur-md tabular-nums">
+                      {formatDuration(probed.duration)}
+                    </span>
+                  )}
+                </div>
+
+                <div className="min-w-0 flex-1">
+                  <span className="inline-flex rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-semibold uppercase tracking-[0.04em] text-[var(--accent)]">
+                    {probed.extractor}
+                  </span>
+                  <h3 className="mt-1.5 line-clamp-2 text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+                    {probed.title}
+                  </h3>
+                  <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                    {probed.channel}
+                    {probed.view_count ? ` · ${formatViews(probed.view_count)}` : ""}
+                  </p>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  <LiquidButton
+                    variant="glass"
+                    size="sm"
+                    onClick={() =>
+                      onStartDownload({
+                        url: probed.url,
+                        format: "mp3",
+                        title: probed.title,
+                        channel: probed.channel,
+                        thumbnail_url: probed.thumbnail_url,
+                        duration: probed.duration,
+                      })
+                    }
+                  >
+                    <Music className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>MP3</span>
+                  </LiquidButton>
+                  <LiquidButton
+                    variant="primary"
+                    size="sm"
+                    onClick={() =>
+                      onStartDownload({
+                        url: probed.url,
+                        format: "mp4_1080",
+                        title: probed.title,
+                        channel: probed.channel,
+                        thumbnail_url: probed.thumbnail_url,
+                        duration: probed.duration,
+                      })
+                    }
+                  >
+                    <Film className="h-3.5 w-3.5" />
+                    <span>MP4 HD</span>
+                  </LiquidButton>
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </LiquidCard>
+
+      {/* Recently Downloaded Media */}
+      <div>
+        <div className="mb-3.5 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Clock className="h-4 w-4 text-[var(--text-tertiary)]" />
+            <h2 className="text-[15.5px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+              Recentes na Biblioteca
+            </h2>
+          </div>
+          <span className="text-[12px] text-[var(--text-tertiary)] tabular-nums">
+            {recentMedia.length} exibidos
+          </span>
         </div>
 
         {recentMedia.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-obsidian-700 bg-obsidian-900/40 p-10 text-center">
-            <Music className="w-8 h-8 text-slate-600 mx-auto mb-2" />
-            <p className="text-sm text-slate-300 font-medium">Sua biblioteca está vazia</p>
-            <p className="text-xs text-slate-500 mt-1">
-              Cole um link acima ou use a barra de Busca Híbrida no topo para baixar sua primeira faixa.
+          <LiquidCard className="flex flex-col items-center justify-center p-10 text-center">
+            <div className="liquid-glass-pill flex h-12 w-12 items-center justify-center rounded-[16px] text-[var(--accent)]">
+              <Music className="h-5 w-5" />
+            </div>
+            <p className="mt-3 text-[14px] font-semibold text-[var(--text-primary)]">
+              Sua biblioteca ainda está limpa
             </p>
-          </div>
+            <p className="mt-1 max-w-md text-[12.5px] text-[var(--text-secondary)]">
+              Cole um link acima ou use a Busca Híbrida para baixar sua primeira faixa em MP3 ou vídeo em Full HD.
+            </p>
+            <LiquidButton
+              variant="glass"
+              size="sm"
+              className="mt-4"
+              onClick={() => onOpenHybridSearch()}
+            >
+              <Search className="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span>Explorar Busca Híbrida</span>
+            </LiquidButton>
+          </LiquidCard>
         ) : (
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
-            {recentMedia.slice(0, 10).map((item) => {
-              const thumb = toAssetUrl(item.thumbnailPath);
-              return (
-                <div
-                  key={item.id}
-                  onClick={() => onPlayTrack(item, recentMedia)}
-                  className="group rounded-xl bg-obsidian-900/80 hover:bg-obsidian-800 border border-obsidian-700/60 hover:border-obsidian-600 p-3 cursor-pointer transition-all"
+          <motion.div
+            variants={STAGGER_CONTAINER}
+            initial="hidden"
+            animate="show"
+            className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3"
+          >
+            {recentMedia.slice(0, 6).map((item) => (
+              <motion.div key={item.id} variants={STAGGER_ITEM}>
+                <LiquidCard
+                  interactive
+                  onClick={() => onPlayMedia(item)}
+                  className="group cursor-pointer p-3"
                 >
-                  <div className="relative aspect-video sm:aspect-square rounded-lg overflow-hidden bg-obsidian-950 mb-3 flex items-center justify-center">
-                    {thumb ? (
-                      <img
-                        src={thumb}
-                        alt={item.title}
-                        className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
-                      />
-                    ) : item.mediaType === "video" ? (
-                      <Film className="w-9 h-9 text-blue-500/60" />
-                    ) : (
-                      <Music className="w-9 h-9 text-slate-600" />
-                    )}
-                    <div className="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 transition flex items-center justify-center">
-                      <div className="w-11 h-11 rounded-full bg-blue-500 text-white flex items-center justify-center shadow-xl transform translate-y-2 group-hover:translate-y-0 transition">
-                        <Play className="w-5 h-5 fill-current ml-0.5" />
+                  <div className="flex items-center gap-3">
+                    <div className="relative h-14 w-14 shrink-0 overflow-hidden rounded-[14px] bg-[var(--glass-well-bg)] shadow-sm">
+                      {item.thumbnail_url ? (
+                        <img
+                          src={item.thumbnail_url}
+                          alt={item.title}
+                          className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#20A4FF]/20 to-[#007AFF]/20 text-[var(--accent)]">
+                          {item.media_type === "video" ? (
+                            <Film className="h-5 w-5" />
+                          ) : (
+                            <Music className="h-5 w-5" />
+                          )}
+                        </div>
+                      )}
+                      <motion.div
+                        transition={APPLE_SPRING}
+                        className="absolute inset-0 flex items-center justify-center bg-black/35 opacity-0 backdrop-blur-[2px] transition-opacity group-hover:opacity-100"
+                      >
+                        <Play className="ml-0.5 h-5 w-5 fill-white text-white" />
+                      </motion.div>
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[13px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+                        {item.title}
+                      </p>
+                      <p className="truncate text-[11.5px] text-[var(--text-secondary)]">
+                        {item.channel}
+                      </p>
+                      <div className="mt-1 flex items-center gap-2 text-[10.5px] text-[var(--text-tertiary)] tabular-nums">
+                        <span className="rounded-md bg-[var(--glass-well-bg)] px-1.5 py-0.5 font-semibold uppercase">
+                          {item.format}
+                        </span>
+                        {item.duration > 0 && <span>{formatDuration(item.duration)}</span>}
                       </div>
                     </div>
-                    <span className="absolute top-2 right-2 text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-black/70 text-slate-200 backdrop-blur">
-                      {item.format}
-                    </span>
                   </div>
-                  <div className="text-sm font-semibold text-slate-100 truncate">{item.title}</div>
-                  <div className="text-xs text-slate-400 truncate mt-0.5">
-                    {item.artist} · {formatBytes(item.sizeBytes)}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                </LiquidCard>
+              </motion.div>
+            ))}
+          </motion.div>
         )}
-      </section>
+      </div>
     </div>
   );
 };

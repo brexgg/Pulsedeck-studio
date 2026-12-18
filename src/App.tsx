@@ -1,21 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
-import { Maximize2, Film, X, Music } from "lucide-react";
-
 import {
-  ActiveTab,
-  AppSettings,
-  DownloadProgressEvent,
-  DownloadTask,
-  EnvStatus,
-  MediaItem,
-  OnlineSearchResult,
-  Playlist,
-  RepeatMode,
-} from "./types/media";
-import { toAssetUrl } from "./lib/format";
+  AmbientCanvas,
+  LiquidGlassDefs,
+  LiquidToastStack,
+} from "./components/LiquidPrimitives";
 import { TitleBar } from "./components/TitleBar";
 import { Sidebar } from "./components/Sidebar";
 import { PlayerBar } from "./components/PlayerBar";
@@ -24,554 +15,500 @@ import { SearchView } from "./views/SearchView";
 import { LibraryView } from "./views/LibraryView";
 import { DownloadsView } from "./views/DownloadsView";
 import { SettingsView } from "./views/SettingsView";
+import { PAGE_VARIANTS } from "./lib/motion";
+import type {
+  AppSettings,
+  DownloadFormat,
+  DownloadRequest,
+  DownloadTask,
+  EngineStatus,
+  GlassIntensity,
+  MediaItem,
+  NavTab,
+  Playlist,
+  ThemeMode,
+  ToastItem,
+} from "./types/media";
+
+const DEFAULT_SETTINGS: AppSettings = {
+  download_dir: "",
+  default_format: "mp3",
+  max_concurrent: 3,
+  theme: "light",
+  glass_intensity: "balanced",
+  reduce_motion: false,
+  embed_thumbnail: true,
+};
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>("home");
-  const [envStatus, setEnvStatus] = useState<EnvStatus | null>(null);
-  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [activeTab, setActiveTab] = useState<NavTab>("home");
+  const [media, setMedia] = useState<MediaItem[]>([]);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
-  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string>("ALL");
-  const [mediaFilter, setMediaFilter] = useState<"all" | "audio" | "video">("all");
-  const [libraryItems, setLibraryItems] = useState<MediaItem[]>([]);
-  const [allMediaCache, setAllMediaCache] = useState<MediaItem[]>([]);
-
-  // Hybrid Search State
-  const [searchQuery, setSearchQuery] = useState("");
-  const [onlineResults, setOnlineResults] = useState<OnlineSearchResult[]>([]);
-  const [searchingOnline, setSearchingOnline] = useState(false);
-  const [searchError, setSearchError] = useState<string | null>(null);
-
-  // Download Queue State
-  const [tasks, setTasks] = useState<DownloadTask[]>([]);
-
-  // Unified HTML5 Media Engine (uses a single <video> element for both audio & video so switching tabs NEVER stops playback)
-  const mediaRef = useRef<HTMLVideoElement | null>(null);
-  const [queue, setQueue] = useState<MediaItem[]>([]);
-  const [currentIndex, setCurrentIndex] = useState<number>(-1);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-  const [volume, setVolume] = useState(0.8);
-  const [muted, setMuted] = useState(false);
-  const [shuffle, setShuffle] = useState(false);
-  const [repeatMode, setRepeatMode] = useState<RepeatMode>("off");
-  const [showQueueDrawer, setShowQueueDrawer] = useState(false);
-
-  const currentTrack = currentIndex >= 0 && currentIndex < queue.length ? queue[currentIndex] : null;
-
-  const refreshEnvAndSettings = useCallback(async () => {
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
+  const [playlistItems, setPlaylistItems] = useState<MediaItem[]>([]);
+  const [downloads, setDownloads] = useState<DownloadTask[]>([]);
+  const [settings, setSettings] = useState<AppSettings>(() => {
+    let savedTheme: ThemeMode = "light";
+    let savedGlass: GlassIntensity = "balanced";
     try {
-      const [env, cfg] = await Promise.all([
-        invoke<EnvStatus>("get_env_status"),
-        invoke<AppSettings>("get_settings"),
-      ]);
-      setEnvStatus(env);
-      setSettings(cfg);
-    } catch {}
+      const t = localStorage.getItem("pulsedeck_theme");
+      if (t === "dark" || t === "light") savedTheme = t;
+      const g = localStorage.getItem("pulsedeck_glass");
+      if (g === "subtle" || g === "balanced" || g === "intense") savedGlass = g;
+    } catch {
+      // ignore
+    }
+    return { ...DEFAULT_SETTINGS, theme: savedTheme, glass_intensity: savedGlass };
+  });
+  const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null);
+
+  // Global Spotlight / Hybrid Search coordination
+  const [topSearchQuery, setTopSearchQuery] = useState("");
+  const [submittedSearchQuery, setSubmittedSearchQuery] = useState("");
+  const [searchTrigger, setSearchTrigger] = useState(0);
+  const [focusSearchTrigger, setFocusSearchTrigger] = useState(0);
+
+  // Player state
+  const [currentTrack, setCurrentTrack] = useState<MediaItem | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [theatreOpen, setTheatreOpen] = useState(false);
+
+  // Dynamic Island Liquid Glass Toasts
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const notify = useCallback(
+    (title: string, detail?: string, tone: "info" | "success" | "error" = "info") => {
+      const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      setToasts((prev) => [...prev.slice(-2), { id, title, detail, tone }]);
+      setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 3600);
+    },
+    []
+  );
+
+  // Sync theme & glass intensity to <html data-theme="..." data-glass="...">
+  useEffect(() => {
+    const theme = settings.theme === "dark" ? "dark" : "light";
+    const glass =
+      settings.glass_intensity === "subtle" || settings.glass_intensity === "intense"
+        ? settings.glass_intensity
+        : "balanced";
+    document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.setAttribute("data-glass", glass);
+    try {
+      localStorage.setItem("pulsedeck_theme", theme);
+      localStorage.setItem("pulsedeck_glass", glass);
+    } catch {
+      // ignore
+    }
+  }, [settings.theme, settings.glass_intensity]);
+
+  const refreshMedia = useCallback(async () => {
+    try {
+      const items = await invoke<MediaItem[]>("cmd_list_media");
+      setMedia(items);
+    } catch {
+      // ignore in browser preview
+    }
   }, []);
 
   const refreshPlaylists = useCallback(async () => {
     try {
-      const list = await invoke<Playlist[]>("get_playlists");
-      setPlaylists(list);
-    } catch {}
+      const pls = await invoke<Playlist[]>("cmd_list_playlists");
+      setPlaylists(pls);
+    } catch {
+      // ignore
+    }
   }, []);
 
-  const refreshLibrary = useCallback(async () => {
+  const refreshEngine = useCallback(async () => {
     try {
-      const [filtered, all] = await Promise.all([
-        invoke<MediaItem[]>("get_library", {
-          playlistId: selectedPlaylistId === "ALL" ? null : selectedPlaylistId,
-          mediaFilter: mediaFilter === "all" ? null : mediaFilter,
-          query: null,
-        }),
-        invoke<MediaItem[]>("get_library", {
-          playlistId: null,
-          mediaFilter: null,
-          query: null,
-        }),
-      ]);
-      setLibraryItems(filtered);
-      setAllMediaCache(all);
-    } catch {}
-  }, [selectedPlaylistId, mediaFilter]);
-
-  const refreshDownloads = useCallback(async () => {
-    try {
-      const q = await invoke<DownloadTask[]>("get_download_queue");
-      setTasks(q);
-    } catch {}
+      const st = await invoke<EngineStatus>("cmd_engine_status");
+      setEngineStatus(st);
+    } catch {
+      // ignore
+    }
   }, []);
 
-  // Initial load + Tauri Event Listeners
+  // Initial load + Tauri real-time listeners
   useEffect(() => {
-    refreshEnvAndSettings();
+    refreshMedia();
     refreshPlaylists();
-    refreshDownloads();
+    refreshEngine();
 
-    const unlistenProgress = listen<DownloadProgressEvent>("download-progress", (event) => {
-      const p = event.payload;
-      setTasks((prev) =>
-        prev.map((t) => {
-          if (t.id !== p.taskId) return t;
-          const nextLogs = p.logLine ? [...t.logs.slice(-199), p.logLine] : t.logs;
-          return {
-            ...t,
-            status: p.status,
-            progress: p.progress,
-            speed: p.speed,
-            eta: p.eta,
-            title: p.title ?? t.title,
-            logs: nextLogs,
-            error: p.error ?? t.error,
-            mediaId: p.mediaId ?? t.mediaId,
-          };
-        })
-      );
+    invoke<AppSettings>("cmd_get_settings")
+      .then((s) => setSettings(s))
+      .catch(() => {});
+
+    invoke<DownloadTask[]>("cmd_list_downloads")
+      .then((list) => setDownloads(list))
+      .catch(() => {});
+
+    const unlistenProgress = listen<DownloadTask>("download-progress", (event) => {
+      const incoming = event.payload;
+      setDownloads((prev) => {
+        const idx = prev.findIndex((t) => t.id === incoming.id);
+        if (idx === -1) return [incoming, ...prev];
+        const copy = [...prev];
+        copy[idx] = incoming;
+        return copy;
+      });
     });
 
-    const unlistenLibrary = listen("library-updated", () => {
-      refreshLibrary();
-      refreshPlaylists();
+    const unlistenDone = listen<MediaItem>("download-completed", (event) => {
+      const item = event.payload;
+      refreshMedia();
+      notify("Download concluído", item.title, "success");
     });
 
     return () => {
-      unlistenProgress.then((fn) => fn());
-      unlistenLibrary.then((fn) => fn());
+      unlistenProgress.then((fn) => fn()).catch(() => {});
+      unlistenDone.then((fn) => fn()).catch(() => {});
     };
-  }, [refreshEnvAndSettings, refreshPlaylists, refreshDownloads, refreshLibrary]);
+  }, [refreshMedia, refreshPlaylists, refreshEngine, notify]);
 
+  // Load playlist items when selected
   useEffect(() => {
-    refreshLibrary();
-  }, [refreshLibrary]);
-
-  // Apply volume & mute to <video>
-  useEffect(() => {
-    if (mediaRef.current) {
-      mediaRef.current.volume = volume;
-      mediaRef.current.muted = muted;
-    }
-  }, [volume, muted]);
-
-  // Load new track into media element
-  useEffect(() => {
-    const el = mediaRef.current;
-    if (!el || !currentTrack) return;
-    const src = toAssetUrl(currentTrack.filePath);
-    if (!src) return;
-    el.src = src;
-    el.play()
-      .then(() => setIsPlaying(true))
-      .catch(() => setIsPlaying(false));
-  }, [currentTrack?.id]);
-
-  const playTrack = useCallback((track: MediaItem, contextQueue: MediaItem[]) => {
-    const list = contextQueue.length > 0 ? contextQueue : [track];
-    const idx = list.findIndex((x) => x.id === track.id);
-    setQueue(list);
-    setCurrentIndex(idx >= 0 ? idx : 0);
-    if (track.mediaType === "video") {
-      setActiveTab("video");
-    }
-  }, []);
-
-  const togglePlay = useCallback(() => {
-    const el = mediaRef.current;
-    if (!el || !currentTrack) return;
-    if (el.paused) {
-      el.play().then(() => setIsPlaying(true)).catch(() => {});
-    } else {
-      el.pause();
-      setIsPlaying(false);
-    }
-  }, [currentTrack]);
-
-  const handleNext = useCallback(() => {
-    if (queue.length === 0) return;
-    if (shuffle && queue.length > 1) {
-      let nextIdx = currentIndex;
-      while (nextIdx === currentIndex) {
-        nextIdx = Math.floor(Math.random() * queue.length);
-      }
-      setCurrentIndex(nextIdx);
+    if (!selectedPlaylistId) {
+      setPlaylistItems([]);
       return;
     }
-    if (currentIndex + 1 < queue.length) {
-      setCurrentIndex(currentIndex + 1);
-    } else if (repeatMode === "all") {
-      setCurrentIndex(0);
-    }
-  }, [queue.length, shuffle, currentIndex, repeatMode]);
+    invoke<MediaItem[]>("cmd_get_playlist_items", { playlistId: selectedPlaylistId })
+      .then((items) => setPlaylistItems(items))
+      .catch(() => setPlaylistItems([]));
+  }, [selectedPlaylistId, media]);
 
-  const handlePrev = useCallback(() => {
-    const el = mediaRef.current;
-    if (el && el.currentTime > 3) {
-      el.currentTime = 0;
-      return;
-    }
-    if (currentIndex > 0) {
-      setCurrentIndex(currentIndex - 1);
-    }
-  }, [currentIndex]);
-
-  const handleEnded = useCallback(() => {
-    if (repeatMode === "one" && mediaRef.current) {
-      mediaRef.current.currentTime = 0;
-      mediaRef.current.play().catch(() => {});
-      return;
-    }
-    handleNext();
-  }, [repeatMode, handleNext]);
-
-  // Global keyboard shortcuts
+  // Global keyboard shortcuts (Ctrl+K Spotlight, Space Play/Pause, Escape Theatre)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (e.code === "Space") {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        togglePlay();
-      } else if (e.code === "ArrowRight" && mediaRef.current) {
-        mediaRef.current.currentTime = Math.min(duration, mediaRef.current.currentTime + 5);
-      } else if (e.code === "ArrowLeft" && mediaRef.current) {
-        mediaRef.current.currentTime = Math.max(0, mediaRef.current.currentTime - 5);
-      } else if (e.key.toLowerCase() === "m") {
-        setMuted((v) => !v);
+        setFocusSearchTrigger((n) => n + 1);
+        return;
+      }
+      if (e.key === "Escape" && theatreOpen) {
+        setTheatreOpen(false);
+        return;
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (
+        e.code === "Space" &&
+        tag !== "INPUT" &&
+        tag !== "TEXTAREA" &&
+        currentTrack
+      ) {
+        e.preventDefault();
+        setIsPlaying((p) => !p);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [togglePlay, duration]);
+  }, [theatreOpen, currentTrack]);
+
+  // Helpers
+  const mediaById = useMemo(() => {
+    const map: Record<string, MediaItem> = {};
+    for (const m of media) map[m.id] = m;
+    return map;
+  }, [media]);
+
+  const localQuickMatches = useMemo(() => {
+    const q = topSearchQuery.trim().toLowerCase();
+    if (!q) return [];
+    return media.filter(
+      (m) =>
+        m.title.toLowerCase().includes(q) || m.channel.toLowerCase().includes(q)
+    );
+  }, [media, topSearchQuery]);
+
+  const activeDownloadsCount = useMemo(
+    () =>
+      downloads.filter((t) =>
+        ["queued", "downloading", "processing"].includes(t.status)
+      ).length,
+    [downloads]
+  );
+
+  const favoritesCount = useMemo(
+    () => media.filter((m) => m.is_favorite).length,
+    [media]
+  );
+
+  const selectedPlaylist = useMemo(
+    () => playlists.find((p) => p.id === selectedPlaylistId) ?? null,
+    [playlists, selectedPlaylistId]
+  );
 
   // Actions
-  const handleStartDownload = async (
-    url: string,
-    format: string,
-    quality: string,
-    playlistId: string | null,
-    titleHint?: string
-  ) => {
-    const created = await invoke<DownloadTask>("enqueue_download", {
-      url,
-      titleHint: titleHint ?? null,
-      format,
-      quality,
-      playlistId,
-    });
-    setTasks((prev) => [created, ...prev]);
-    setActiveTab("downloads");
-  };
-
-  const handleOnlineSearch = async () => {
-    const q = searchQuery.trim();
-    if (!q) return;
-    setActiveTab("search");
-    setSearchingOnline(true);
-    setSearchError(null);
+  const handleUpdateSettings = async (next: AppSettings) => {
+    setSettings(next);
     try {
-      const res = await invoke<OnlineSearchResult[]>("search_online", {
-        query: q,
-        limit: 10,
-      });
-      setOnlineResults(res);
-    } catch (err: any) {
-      setSearchError(String(err));
-    } finally {
-      setSearchingOnline(false);
+      await invoke("cmd_save_settings", { settings: next });
+    } catch (err) {
+      notify("Erro ao salvar ajustes", String(err), "error");
     }
   };
 
-  const localSearchMatches = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return allMediaCache.slice(0, 8);
-    return allMediaCache.filter(
-      (m) => m.title.toLowerCase().includes(q) || m.artist.toLowerCase().includes(q)
-    );
-  }, [allMediaCache, searchQuery]);
-
-  const activeDownloadCount = useMemo(
-    () =>
-      tasks.filter(
-        (t) => t.status === "queued" || t.status === "downloading" || t.status === "processing"
-      ).length,
-    [tasks]
-  );
-
-  const handleImportFiles = async () => {
-    try {
-      const selected = await open({
-        multiple: true,
-        filters: [
-          {
-            name: "Mídia",
-            extensions: ["mp3", "mp4", "m4a", "flac", "wav", "opus", "webm", "mkv"],
-          },
-        ],
-      });
-      if (!selected) return;
-      const paths = Array.isArray(selected) ? selected : [selected];
-      await invoke("import_local_files", { paths });
-      await refreshLibrary();
-    } catch {}
+  const handleToggleTheme = () => {
+    const nextTheme: ThemeMode = settings.theme === "dark" ? "light" : "dark";
+    handleUpdateSettings({ ...settings, theme: nextTheme });
   };
 
-  return (
-    <div className="h-screen w-screen flex flex-col bg-obsidian-950 text-slate-100 overflow-hidden">
-      <TitleBar
-        searchQuery={searchQuery}
-        onSearchChange={(val) => {
-          setSearchQuery(val);
-          if (val.trim() && activeTab !== "search") setActiveTab("search");
-        }}
-        onSearchSubmit={handleOnlineSearch}
-      />
+  const handleSubmitSpotlightSearch = (q: string) => {
+    setSubmittedSearchQuery(q);
+    setSearchTrigger((n) => n + 1);
+    setSelectedPlaylistId(null);
+    setActiveTab("search");
+  };
 
-      <div className="flex-1 flex min-h-0 relative">
-        <Sidebar
-          activeTab={activeTab}
-          onSelectTab={setActiveTab}
-          playlists={playlists}
-          selectedPlaylistId={selectedPlaylistId}
-          onSelectPlaylist={setSelectedPlaylistId}
-          onCreatePlaylist={async (name) => {
-            await invoke("create_playlist", { name, description: "" });
-            await refreshPlaylists();
-          }}
-          onDeletePlaylist={async (id) => {
-            await invoke("delete_playlist", { playlistId: id });
-            if (selectedPlaylistId === id) setSelectedPlaylistId("ALL");
-            await refreshPlaylists();
-          }}
-          activeDownloadCount={activeDownloadCount}
-          envStatus={envStatus}
-          onOpenDownloadsFolder={() => invoke("open_downloads_folder")}
+  const handleStartDownload = async (req: DownloadRequest) => {
+    try {
+      const task = await invoke<DownloadTask>("cmd_start_download", { req });
+      setDownloads((prev) => [task, ...prev.filter((t) => t.id !== task.id)]);
+      notify("Adicionado à fila", req.title || req.url, "info");
+    } catch (err) {
+      notify("Erro ao iniciar download", String(err), "error");
+    }
+  };
+
+  const handlePlayMedia = (item: MediaItem) => {
+    setCurrentTrack(item);
+    setIsPlaying(true);
+    if (item.media_type === "video") {
+      setTheatreOpen(true);
+    }
+    invoke("cmd_increment_play_count", { id: item.id }).catch(() => {});
+  };
+
+  const handleToggleFavorite = async (id: string) => {
+    try {
+      const isFav = await invoke<boolean>("cmd_toggle_favorite", { id });
+      setMedia((prev) =>
+        prev.map((m) => (m.id === id ? { ...m, is_favorite: isFav } : m))
+      );
+      setCurrentTrack((prev) =>
+        prev && prev.id === id ? { ...prev, is_favorite: isFav } : prev
+      );
+    } catch (err) {
+      notify("Erro ao favoritar", String(err), "error");
+    }
+  };
+
+  const handleDeleteMedia = async (id: string, deleteFile: boolean) => {
+    try {
+      await invoke("cmd_delete_media", { id, deleteFile });
+      setMedia((prev) => prev.filter((m) => m.id !== id));
+      if (currentTrack?.id === id) {
+        setCurrentTrack(null);
+        setIsPlaying(false);
+        setTheatreOpen(false);
+      }
+      refreshPlaylists();
+      notify("Removido da biblioteca", undefined, "info");
+    } catch (err) {
+      notify("Erro ao remover", String(err), "error");
+    }
+  };
+
+  const handleRevealFile = (path: string) => {
+    invoke("cmd_reveal_in_folder", { path }).catch((err) =>
+      notify("Não foi possível abrir a pasta", String(err), "error")
+    );
+  };
+
+  const handleNextTrack = () => {
+    if (!currentTrack || media.length === 0) return;
+    const idx = media.findIndex((m) => m.id === currentTrack.id);
+    const next = media[(idx + 1) % media.length];
+    if (next) handlePlayMedia(next);
+  };
+
+  const handlePrevTrack = () => {
+    if (!currentTrack || media.length === 0) return;
+    const idx = media.findIndex((m) => m.id === currentTrack.id);
+    const prev = media[(idx - 1 + media.length) % media.length];
+    if (prev) handlePlayMedia(prev);
+  };
+
+  const handleUpdateYtDlp = async () => {
+    try {
+      notify("Atualizando yt-dlp...", "Aguarde alguns segundos", "info");
+      const out = await invoke<string>("cmd_update_yt_dlp");
+      notify("Motor atualizado", out.slice(0, 72), "success");
+      await refreshEngine();
+    } catch (err) {
+      notify("Falha ao atualizar yt-dlp", String(err), "error");
+    }
+  };
+
+  const themeMode: ThemeMode = settings.theme === "dark" ? "dark" : "light";
+
+  return (
+    <MotionConfig reducedMotion={settings.reduce_motion ? "always" : "user"}>
+      <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+        <LiquidGlassDefs />
+        <AmbientCanvas
+          artworkUrl={currentTrack?.thumbnail_url}
+          reduceMotion={settings.reduce_motion}
+        />
+        <LiquidToastStack toasts={toasts} />
+
+        <TitleBar
+          query={topSearchQuery}
+          onQueryChange={setTopSearchQuery}
+          onSubmitSearch={handleSubmitSpotlightSearch}
+          localQuickMatches={localQuickMatches}
+          onPlayLocal={handlePlayMedia}
+          theme={themeMode}
+          onToggleTheme={handleToggleTheme}
+          focusTrigger={focusSearchTrigger}
         />
 
-        {/* Main Viewport */}
-        <main className="flex-1 overflow-y-auto bg-obsidian-950 relative">
-          {activeTab === "home" && (
-            <HomeView
-              recentMedia={allMediaCache}
-              playlists={playlists}
-              defaultFormat={settings?.defaultFormat ?? "mp3"}
-              defaultQuality={settings?.defaultQuality ?? "320"}
-              onStartDownload={(u, f, q, pl) => handleStartDownload(u, f, q, pl)}
-              onPlayTrack={playTrack}
-            />
-          )}
+        <div className="relative z-10 flex min-h-0 flex-1 overflow-hidden">
+          <Sidebar
+            activeTab={activeTab}
+            onSelectTab={setActiveTab}
+            activeDownloadsCount={activeDownloadsCount}
+            libraryCount={media.length}
+            playlists={playlists}
+            selectedPlaylistId={selectedPlaylistId}
+            onSelectPlaylist={setSelectedPlaylistId}
+            engineStatus={engineStatus}
+          />
 
-          {activeTab === "search" && (
-            <SearchView
-              query={searchQuery}
-              localMatches={localSearchMatches}
-              onlineResults={onlineResults}
-              searchingOnline={searchingOnline}
-              searchError={searchError}
-              onTriggerOnlineSearch={handleOnlineSearch}
-              onPlayLocal={playTrack}
-              onQuickDownload={(res, fmt) =>
-                handleStartDownload(
-                  res.webpageUrl,
-                  fmt,
-                  fmt === "mp3" ? "320" : "1080",
-                  null,
-                  res.title
-                )
-              }
-            />
-          )}
-
-          {activeTab === "library" && (
-            <LibraryView
-              items={libraryItems}
-              playlists={playlists}
-              selectedPlaylistId={selectedPlaylistId}
-              currentTrackId={currentTrack?.id ?? null}
-              mediaFilter={mediaFilter}
-              onChangeFilter={setMediaFilter}
-              onPlayTrack={playTrack}
-              onScanFolder={async () => {
-                await invoke("scan_local_library");
-                await refreshLibrary();
-              }}
-              onImportFiles={handleImportFiles}
-              onAddToPlaylist={async (plId, mId) => {
-                await invoke("add_to_playlist", { playlistId: plId, mediaId: mId });
-                await refreshPlaylists();
-              }}
-              onRemoveFromPlaylist={async (plId, mId) => {
-                await invoke("remove_from_playlist", { playlistId: plId, mediaId: mId });
-                await refreshLibrary();
-                await refreshPlaylists();
-              }}
-              onDeleteItem={async (mId, delFile) => {
-                await invoke("delete_media_item", { mediaId: mId, deleteFile: delFile });
-                await refreshLibrary();
-                await refreshPlaylists();
-              }}
-            />
-          )}
-
-          {activeTab === "downloads" && (
-            <DownloadsView
-              tasks={tasks}
-              onCancelTask={async (taskId) => {
-                await invoke("cancel_download", { taskId });
-              }}
-              onClearFinished={async () => {
-                await invoke("clear_finished_downloads");
-                await refreshDownloads();
-              }}
-            />
-          )}
-
-          {activeTab === "settings" && (
-            <SettingsView
-              settings={settings}
-              envStatus={envStatus}
-              onSaveSettings={async (cfg) => {
-                await invoke("save_settings", { settings: cfg });
-                setSettings(cfg);
-                await refreshEnvAndSettings();
-              }}
-              onUpdateYtdlp={() => invoke<string>("update_ytdlp_engine")}
-            />
-          )}
-
-          {/* Persistent Video Theater Stage (always mounted so playback never interrupts on tab switch) */}
-          <div
-            className={
-              activeTab === "video"
-                ? "h-full w-full flex flex-col p-6"
-                : currentTrack?.mediaType === "video" && isPlaying
-                ? "fixed bottom-24 right-5 w-64 aspect-video rounded-xl overflow-hidden border border-obsidian-600 shadow-2xl z-20 bg-black cursor-pointer"
-                : "hidden"
-            }
-            onClick={() => {
-              if (activeTab !== "video") setActiveTab("video");
-            }}
-          >
-            {activeTab === "video" && (
-              <div className="flex items-center justify-between mb-3 shrink-0">
-                <div>
-                  <h1 className="text-xl font-bold text-white">
-                    {currentTrack ? currentTrack.title : "Modo Teatro (Vídeo)"}
-                  </h1>
-                  <p className="text-xs text-slate-400">
-                    {currentTrack ? currentTrack.artist : "Selecione um vídeo MP4 na biblioteca para assistir"}
-                  </p>
-                </div>
-                {currentTrack?.mediaType === "video" && (
-                  <button
-                    onClick={() => mediaRef.current?.requestFullscreen?.()}
-                    className="px-3 py-1.5 rounded-lg bg-obsidian-800 hover:bg-obsidian-700 border border-obsidian-700 text-xs text-slate-200 flex items-center gap-1.5"
-                  >
-                    <Maximize2 className="w-3.5 h-3.5" />
-                    Tela Cheia
-                  </button>
-                )}
-              </div>
-            )}
-
-            <div className="flex-1 rounded-2xl overflow-hidden bg-black border border-obsidian-800 flex items-center justify-center relative">
-              <video
-                ref={mediaRef}
-                onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
-                onPlay={() => setIsPlaying(true)}
-                onPause={() => setIsPlaying(false)}
-                onEnded={handleEnded}
-                onDoubleClick={() => mediaRef.current?.requestFullscreen?.()}
-                className={
-                  currentTrack?.mediaType === "video"
-                    ? "w-full h-full object-contain"
-                    : "hidden"
-                }
-              />
-              {activeTab === "video" && currentTrack?.mediaType !== "video" && (
-                <div className="text-center text-slate-500 space-y-2 p-8">
-                  <Film className="w-12 h-12 mx-auto opacity-40" />
-                  <p className="text-sm font-medium text-slate-300">
-                    Nenhum vídeo MP4 em reprodução
-                  </p>
-                  <p className="text-xs">
-                    Toque um vídeo da sua Biblioteca ou baixe um MP4 para abrir no Modo Teatro.
-                  </p>
-                </div>
-              )}
-            </div>
-          </div>
-        </main>
-
-        {/* Playback Queue Drawer */}
-        {showQueueDrawer && (
-          <aside className="w-72 bg-obsidian-900 border-l border-obsidian-700/70 flex flex-col shrink-0 z-20">
-            <div className="p-3.5 border-b border-obsidian-800 flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                Fila de Reprodução ({queue.length})
-              </span>
-              <button
-                onClick={() => setShowQueueDrawer(false)}
-                className="p-1 text-slate-400 hover:text-white"
+          <main className="relative flex-1 overflow-y-auto px-6 pb-8 pt-2">
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={activeTab + (selectedPlaylistId || "")}
+                variants={PAGE_VARIANTS}
+                initial="initial"
+                animate="animate"
+                exit="exit"
+                className="min-h-full"
               >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-2 space-y-1">
-              {queue.map((item, idx) => (
-                <div
-                  key={`${item.id}-${idx}`}
-                  onClick={() => setCurrentIndex(idx)}
-                  className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg cursor-pointer text-xs transition ${
-                    idx === currentIndex
-                      ? "bg-blue-500/15 text-blue-400"
-                      : "text-slate-300 hover:bg-obsidian-800"
-                  }`}
-                >
-                  {item.mediaType === "video" ? (
-                    <Film className="w-3.5 h-3.5 shrink-0" />
-                  ) : (
-                    <Music className="w-3.5 h-3.5 shrink-0" />
-                  )}
-                  <span className="truncate">{item.title}</span>
-                </div>
-              ))}
-            </div>
-          </aside>
-        )}
-      </div>
+                {activeTab === "home" && (
+                  <HomeView
+                    defaultFormat={(settings.default_format as DownloadFormat) || "mp3"}
+                    recentMedia={media}
+                    totalMediaCount={media.length}
+                    favoritesCount={favoritesCount}
+                    activeDownloadsCount={activeDownloadsCount}
+                    onStartDownload={handleStartDownload}
+                    onPlayMedia={handlePlayMedia}
+                    onOpenHybridSearch={(q) => {
+                      if (q) {
+                        setTopSearchQuery(q);
+                        handleSubmitSpotlightSearch(q);
+                      } else {
+                        setActiveTab("search");
+                      }
+                    }}
+                    onNotify={notify}
+                  />
+                )}
 
-      <PlayerBar
-        currentTrack={currentTrack}
-        isPlaying={isPlaying}
-        currentTime={currentTime}
-        duration={duration}
-        volume={volume}
-        muted={muted}
-        shuffle={shuffle}
-        repeatMode={repeatMode}
-        onTogglePlay={togglePlay}
-        onPrev={handlePrev}
-        onNext={handleNext}
-        onSeek={(secs) => {
-          if (mediaRef.current) {
-            mediaRef.current.currentTime = secs;
-            setCurrentTime(secs);
-          }
-        }}
-        onVolumeChange={(v) => {
-          setVolume(v);
-          if (v > 0 && muted) setMuted(false);
-        }}
-        onToggleMute={() => setMuted((m) => !m)}
-        onToggleShuffle={() => setShuffle((s) => !s)}
-        onCycleRepeat={() =>
-          setRepeatMode((r) => (r === "off" ? "all" : r === "all" ? "one" : "off"))
-        }
-        onOpenTheater={() => setActiveTab("video")}
-        onToggleQueue={() => setShowQueueDrawer((v) => !v)}
-      />
-    </div>
+                {activeTab === "search" && (
+                  <SearchView
+                    externalQuery={submittedSearchQuery}
+                    searchTrigger={searchTrigger}
+                    mediaById={mediaById}
+                    onStartDownload={handleStartDownload}
+                    onPlayMedia={handlePlayMedia}
+                    onUpdateYtDlp={handleUpdateYtDlp}
+                  />
+                )}
+
+                {activeTab === "library" && (
+                  <LibraryView
+                    media={selectedPlaylistId ? playlistItems : media}
+                    playlists={playlists}
+                    selectedPlaylist={selectedPlaylist}
+                    currentTrackId={currentTrack?.id ?? null}
+                    isPlaying={isPlaying}
+                    onPlayMedia={handlePlayMedia}
+                    onToggleFavorite={handleToggleFavorite}
+                    onDeleteMedia={handleDeleteMedia}
+                    onRevealFile={handleRevealFile}
+                    onCreatePlaylist={async (name) => {
+                      try {
+                        await invoke("cmd_create_playlist", { name });
+                        await refreshPlaylists();
+                        notify("Playlist criada", name, "success");
+                      } catch (err) {
+                        notify("Erro ao criar playlist", String(err), "error");
+                      }
+                    }}
+                    onDeletePlaylist={async (id) => {
+                      try {
+                        await invoke("cmd_delete_playlist", { id });
+                        setSelectedPlaylistId(null);
+                        await refreshPlaylists();
+                        notify("Playlist excluída", undefined, "info");
+                      } catch (err) {
+                        notify("Erro ao excluir playlist", String(err), "error");
+                      }
+                    }}
+                    onAddToPlaylist={async (playlistId, mediaId) => {
+                      try {
+                        await invoke("cmd_add_to_playlist", { playlistId, mediaId });
+                        await refreshPlaylists();
+                        notify("Adicionado à playlist", undefined, "success");
+                      } catch (err) {
+                        notify("Erro", String(err), "error");
+                      }
+                    }}
+                  />
+                )}
+
+                {activeTab === "downloads" && (
+                  <DownloadsView
+                    tasks={downloads}
+                    onCancel={async (taskId) => {
+                      await invoke("cmd_cancel_download", { taskId }).catch(() => {});
+                    }}
+                    onRetry={handleStartDownload}
+                    onClearFinished={async () => {
+                      const next = await invoke<DownloadTask[]>(
+                        "cmd_clear_finished_downloads"
+                      ).catch(() => downloads);
+                      setDownloads(next);
+                    }}
+                    onRevealFile={handleRevealFile}
+                  />
+                )}
+
+                {activeTab === "settings" && (
+                  <SettingsView
+                    settings={settings}
+                    engineStatus={engineStatus}
+                    onUpdateSettings={handleUpdateSettings}
+                    onUpdateYtDlp={handleUpdateYtDlp}
+                    onRefreshEngine={refreshEngine}
+                  />
+                )}
+              </motion.div>
+            </AnimatePresence>
+          </main>
+        </div>
+
+        <PlayerBar
+          currentTrack={currentTrack}
+          isPlaying={isPlaying}
+          onTogglePlay={() => setIsPlaying((p) => !p)}
+          onNext={handleNextTrack}
+          onPrev={handlePrevTrack}
+          onToggleFavorite={handleToggleFavorite}
+          onClosePlayer={() => {
+            setCurrentTrack(null);
+            setIsPlaying(false);
+            setTheatreOpen(false);
+          }}
+          theatreOpen={theatreOpen}
+          onSetTheatreOpen={setTheatreOpen}
+        />
+      </div>
+    </MotionConfig>
   );
 }
 

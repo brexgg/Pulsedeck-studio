@@ -1,11 +1,21 @@
 <!doctype html>
-<html lang="pt-BR" class="dark">
+<html lang="pt-BR" data-theme="light" data-glass="balanced">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>PulseDeck Studio</title>
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem("pulsedeck_theme") || "light";
+          var g = localStorage.getItem("pulsedeck_glass") || "balanced";
+          document.documentElement.setAttribute("data-theme", t);
+          document.documentElement.setAttribute("data-glass", g);
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="bg-obsidian-950 text-slate-100 antialiased selection:bg-blue-500/30 selection:text-blue-200 overflow-hidden">
+  <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
