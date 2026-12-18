@@ -1,0 +1,76 @@
+name: Build PulseDeck Studio (Linux .deb + AppImage)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri v2 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Ensure Tauri Icons Exist
+        run: |
+          if [ ! -f "src-tauri/icons/128x128.png" ]; then
+            python3 -c '
+          import os, zlib, struct
+          os.makedirs("src-tauri/icons", exist_ok=True)
+          size = 256
+          raw = bytearray()
+          for y in range(size):
+              raw.append(0)
+              for x in range(size):
+                  raw.extend((15, 23, 42, 255))
+          def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+          ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b"")
+          open("src-tauri/icons/icon.png", "wb").write(png)
+          '
+            npm run tauri -- icon src-tauri/icons/icon.png
+          fi
+
+      - name: Fetch Linux yt-dlp binary
+        run: |
+          mkdir -p src-tauri/bin
+          curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o src-tauri/bin/yt-dlp
+          chmod +x src-tauri/bin/yt-dlp
+
+      - name: Build Tauri App (.deb and .AppImage)
+        run: npm run tauri build -- --bundles deb,appimage
+
+      - name: Upload Linux Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PulseDeck-Studio-Linux
+          path: |
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/appimage/*.AppImage
